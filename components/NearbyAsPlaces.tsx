@@ -3,6 +3,7 @@ import { router } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useAppTheme } from '../hooks/use-app-theme';
+import type { AsAnalysisResult as AnalysisResult } from '../lib/asAnalysis';
 import { supabase } from '../lib/supabase';
 
 type NearbyPlace = {
@@ -23,8 +24,31 @@ type NearbyPlace = {
   internal: boolean;
 };
 
-export default function NearbyAsPlaces({ analysisId, homeId }: { analysisId: string; homeId: string | null | undefined }) {
+export default function NearbyAsPlaces({
+  analysisId,
+  homeId,
+  result,
+}: {
+  analysisId: string;
+  homeId: string | null | undefined;
+  result: AnalysisResult;
+}) {
   const theme = useAppTheme();
+  const isSelfRepair =
+  result.recommended_action === 'self_repair';
+
+const needsProfessional =
+  result.recommended_action === 'complex' ||
+  result.recommended_action === 'expert_required';
+
+const shouldShowSupplies =
+  isSelfRepair;
+
+const shouldShowServices =
+  needsProfessional;
+
+const shouldLoadPlaces =
+  shouldShowSupplies || shouldShowServices;
   const styles = useMemo(() => StyleSheet.create({
     root: { gap: 20, paddingTop: 8 },
     section: { gap: 10 },
@@ -47,7 +71,12 @@ export default function NearbyAsPlaces({ analysisId, homeId }: { analysisId: str
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (!homeId) { setBusy(false); setPlaces([]); return; }
+    if (!homeId || !shouldLoadPlaces) {
+      setBusy(false);
+      setPlaces([]);
+      setError('');
+      return;
+    }
     let active = true;
     setBusy(true); setError('');
     void supabase.functions.invoke('nearby-as-places', { body: { analysis_id: analysisId, home_id: homeId } })
@@ -65,11 +94,33 @@ export default function NearbyAsPlaces({ analysisId, homeId }: { analysisId: str
       .catch(() => { if (active) setError('주변 업체를 불러오지 못했습니다.'); })
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
-  }, [analysisId, homeId]);
+  }, [analysisId, homeId, shouldLoadPlaces]);
 
-  if (!homeId) return <Text style={styles.help}>집을 선택해 분석하면 가까운 철물점과 수리업체를 안내해 드려요.</Text>;
-  if (busy) return <View style={styles.root}><ActivityIndicator color={theme.primary} /><Text style={styles.help}>집 주변의 실제 업체를 찾고 있어요...</Text></View>;
+  if (!shouldLoadPlaces) {
+  return null;
+}
 
+  if (!homeId) {
+  return (
+    <Text style={styles.help}>
+      {shouldShowSupplies
+        ? '집을 선택하면 필요한 물품을 살 수 있는 가까운 판매점을 안내해 드려요.'
+        : '집을 선택하면 가까운 수리업체를 안내해 드려요.'}
+    </Text>
+  );
+}
+if (busy) {
+  return (
+    <View style={styles.root}>
+      <ActivityIndicator color={theme.primary} />
+      <Text style={styles.help}>
+        {shouldShowSupplies
+          ? '집 주변의 필요한 물품 판매점을 찾고 있어요...'
+          : '집 주변의 수리업체를 찾고 있어요...'}
+      </Text>
+    </View>
+  );
+}
   const openDirections = (place: NearbyPlace) => Linking.openURL(`https://map.kakao.com/link/to/${encodeURIComponent(place.name)},${place.latitude},${place.longitude}`);
   const renderPlace = (place: NearbyPlace, index: number) => <View key={`${place.internal ? 'i' : 'e'}-${place.id || place.name}-${index}`} style={styles.card}>
     <View style={styles.top}><Text style={styles.name}>{place.name}</Text>{place.distance_m != null ? <Text style={styles.distance}>{place.distance_m < 1000 ? `${place.distance_m}m` : `${(place.distance_m / 1000).toFixed(1)}km`}</Text> : null}</View>
@@ -86,10 +137,52 @@ export default function NearbyAsPlaces({ analysisId, homeId }: { analysisId: str
   const supplies = places.filter(place => place.kind === 'supplies');
   const services = places.filter(place => place.kind === 'service');
 
-  return <View style={styles.root}>
-    {error ? <Text style={styles.error}>{error}</Text> : null}
-    <View style={styles.section}><Text style={styles.heading}>필요한 물품을 살 수 있는 곳</Text>{supplies.length ? supplies.map(renderPlace) : <Text style={styles.help}>가까운 판매점을 찾지 못했습니다.</Text>}</View>
-    <View style={styles.section}><Text style={styles.heading}>전문가가 필요하다면</Text>{services.length ? services.map(renderPlace) : <Text style={styles.help}>가까운 수리업체를 찾지 못했습니다.</Text>}</View>
-    <Text style={styles.help}>업체 정보는 앱의 실제 가게 데이터와 Kakao 지역검색 결과이며, AI가 가게 이름이나 영업 정보를 생성하지 않습니다.</Text>
-  </View>;
+  return (
+  <View style={styles.root}>
+    {error ? (
+      <Text style={styles.error}>
+        {error}
+      </Text>
+    ) : null}
+
+    {shouldShowSupplies ? (
+      <View style={styles.section}>
+        <Text style={styles.heading}>
+          필요한 물품을 살 수 있는 곳
+        </Text>
+
+        {supplies.length ? (
+          supplies.map(renderPlace)
+        ) : (
+          <Text style={styles.help}>
+            가까운 판매점을 찾지 못했습니다.
+          </Text>
+        )}
+      </View>
+    ) : null}
+
+    {shouldShowServices ? (
+      <View style={styles.section}>
+        <Text style={styles.heading}>
+          전문가가 필요하다면
+        </Text>
+
+        {services.length ? (
+          services.map(renderPlace)
+        ) : (
+          <Text style={styles.help}>
+            가까운 수리업체를 찾지 못했습니다.
+          </Text>
+        )}
+      </View>
+    ) : null}
+
+    {(shouldShowSupplies || shouldShowServices) ? (
+      <Text style={styles.help}>
+        업체 정보는 앱의 실제 가게 데이터와 Kakao 지역검색 결과이며,
+        AI가 가게 이름이나 영업 정보를 생성하지 않습니다.
+      </Text>
+    ) : null}
+  </View>
+);
 }

@@ -1,5 +1,5 @@
 // 견적문의 작성 화면: 사용자가 가게를 선택해 신청자 정보, 주소, 희망 일정, 사진/영상을 제출한다.
-// 한 가게당 중복 문의 제한과 알림 발송 흐름을 수정할 때 이 파일을 확인한다.
+// 기존 문의가 있어도 새 문의를 받고, 가게별 차단은 DB에서 검증한다.
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as ImagePicker from 'expo-image-picker';
 import { router, Stack, useFocusEffect, useLocalSearchParams } from 'expo-router';
@@ -185,15 +185,33 @@ const maxAttachments =
   const uploadedCount = useRef(0);
   const submitLock = useRef(false);
   const pickerLock = useRef(false);
+  const homePromptShown = useRef(false);
   const [stores, setStores] = useState<any[]>([]);
   const [staffMembers, setStaffMembers] = useState<any[]>([]);
-  const [activeStoreRequestIds, setActiveStoreRequestIds] = useState<Record<string, number>>({});
   const [selectedStoreCategory, setSelectedStoreCategory] = useState('전체');
   const [selectedStoreId, setSelectedStoreId] = useState<string | null>(null);
   const [selectedStaffUserId, setSelectedStaffUserId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [message, setMessage] = useState('');
   const selectedHome = useMemo(() => homes.find(home => home.id === selectedHomeId) ?? null, [homes, selectedHomeId]);
+
+  const promptForHome = useCallback(() => {
+    if (homePromptShown.current) return;
+    homePromptShown.current = true;
+
+    const message = 'A/S를 받을 장소를 입력하시면 가까운 철물점과 수리업체를 안내해드려요.';
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm(`A/S 받을 장소를 입력해 주세요\n${message}`)) {
+        router.push('/my/home-edit' as any);
+      }
+      return;
+    }
+
+    Alert.alert('A/S 받을 장소를 입력해 주세요', message, [
+      { text: '나중에', style: 'cancel' },
+      { text: '장소 입력하기', onPress: () => router.push('/my/home-edit' as any) },
+    ]);
+  }, []);
 
   const loadHomes = useCallback(async () => {
     if (!user) { setHomes([]); setSelectedHomeId(null); return; }
@@ -203,10 +221,11 @@ const maxAttachments =
       setSelectedHomeId(previous => next.some(home => home.id === previous)
         ? previous
         : next.find(home => home.is_default)?.id ?? next[0]?.id ?? null);
+      if (SIMPLE_AS_MODE && !next.length) promptForHome();
     } catch {
       setHomeLoadError('등록한 집을 불러오지 못했습니다.');
     }
-  }, [user]);
+  }, [promptForHome, user]);
 
   const changeStep = useCallback((step: 'question' | 'answer' | 'consult') => {
     Keyboard.dismiss();
@@ -268,64 +287,6 @@ const maxAttachments =
     void loadDefaultRegion();
     void loadStores();
   }, []);
-
-  const loadActiveStoreRequests = useCallback(async () => {
-    if (!user) return;
-
-    const { data, error } = await supabase
-      .from('estimate_requests')
-      .select(`
-        id,
-        preferred_store_user_id,
-        assigned_store_user_id,
-        status,
-        estimate_request_store_statuses (
-          store_user_id,
-          status
-        )
-      `)
-      .eq('user_id', user.id)
-      .neq('status', 'closed')
-      .neq('status', 'hidden')
-      .order('created_at', { ascending: false })
-      .limit(200);
-
-    if (error) {      setActiveStoreRequestIds({});
-      return;
-    }
-
-    const nextMap = (data || []).reduce<Record<string, number>>((acc, item: any) => {
-      const storeId = item.assigned_store_user_id || item.preferred_store_user_id;
-      if (!storeId || acc[storeId]) return acc;
-
-      const storeStatus = (item.estimate_request_store_statuses || []).find(
-        (row: any) => row.store_user_id === storeId
-      )?.status;
-
-      if (storeStatus === 'completed' || storeStatus === 'closed') return acc;
-
-      acc[storeId] = Number(item.id);
-      return acc;
-    }, {});
-
-    setActiveStoreRequestIds(nextMap);
-  }, [user]);
-
-  useEffect(() => {
-    if (!user) {
-      setActiveStoreRequestIds({});
-      return;
-    }
-
-    void loadActiveStoreRequests();
-  }, [loadActiveStoreRequests, user]);
-
-  useEffect(() => {
-    if (selectedStoreId && activeStoreRequestIds[selectedStoreId]) {
-      setSelectedStoreId(null);
-      setSelectedStaffUserId(null);
-    }
-  }, [activeStoreRequestIds, selectedStoreId]);
 
   const loadStores = async () => {
     const { data, error } = await supabase
@@ -665,15 +626,6 @@ const maxAttachments =
       return;
     }
 
-    if (!createdRequestId && selectedStoreId && activeStoreRequestIds[selectedStoreId]) {
-      setMessage(
-        SIMPLE_AS_MODE
-          ? '이미 이 가게에 진행 중인 문의가 있습니다. 기존 문의가 종료된 뒤 새로 신청할 수 있습니다.'
-          : '이미 이 가게에 진행 중인 견적문의가 있습니다. 기존 문의가 종료된 뒤 새로 신청할 수 있습니다.'
-      );
-      return;
-    }
-
     if (!trimmedTitle) {
       setMessage('문의 제목을 입력해 주세요.');
       return;
@@ -725,14 +677,7 @@ const maxAttachments =
           .single();
 
         if (error) {
-          setMessage(
-            error.message.includes('이미 이 가게에 진행 중인 견적문의')
-              ? SIMPLE_AS_MODE
-                ? '이미 이 가게에 진행 중인 문의가 있습니다. 기존 문의가 종료된 뒤 새로 신청할 수 있습니다.'
-                : '이미 이 가게에 진행 중인 견적문의가 있습니다. 기존 문의가 종료된 뒤 새로 신청할 수 있습니다.'
-              : error.message
-          );
-          await loadActiveStoreRequests();
+          setMessage(error.message);
           return;
         }
 
@@ -903,7 +848,7 @@ const maxAttachments =
             </TouchableOpacity>
             {homeSelectorOpen ? <View style={styles.homeOptions}>{homes.map(home => <TouchableOpacity key={home.id} style={[styles.homeOption, home.id === selectedHomeId && styles.homeOptionActive]} onPress={() => { setSelectedHomeId(home.id); setAddress(formatHomeAddress(home)); setHomeSelectorOpen(false); }}><View style={styles.flex}><Text style={styles.label}>{home.name}{home.is_default ? ' · 기본 집' : ''}</Text><Text style={styles.imageHelp}>{formatHomeAddress(home)}</Text></View>{home.id === selectedHomeId ? <Ionicons name="checkmark-circle" size={22} color={theme.primary} /> : null}</TouchableOpacity>)}</View> : null}
             <TouchableOpacity style={styles.homeManage} onPress={() => router.push('/my/homes' as any)}><Text style={styles.linkText}>내 집 관리</Text></TouchableOpacity>
-          </> : <View style={styles.homeEmpty}><Text style={styles.imageHelp}>{homeLoadError || '등록된 집이 없습니다. 내 집을 먼저 등록해주세요.'}</Text><TouchableOpacity onPress={() => router.push('/my/home-edit' as any)}><Text style={styles.linkText}>집 등록하기</Text></TouchableOpacity></View>}
+          </> : <View style={styles.homeEmpty}><Text style={styles.imageHelp}>{homeLoadError || 'A/S를 받을 장소를 입력하시면 가까운 철물점과 수리업체를 안내해드려요.'}</Text><TouchableOpacity onPress={() => router.push('/my/home-edit' as any)}><Text style={styles.linkText}>A/S 받을 장소 입력하기</Text></TouchableOpacity></View>}
       </View> : null}
       {SIMPLE_AS_MODE ? mediaSection : null}
       {SIMPLE_AS_MODE ? <View style={styles.voiceBand}>
@@ -1245,7 +1190,6 @@ const maxAttachments =
           >
             {filteredStores.map((store) => {
               const active = selectedStoreId === store.id;
-              const alreadyRequested = Boolean(activeStoreRequestIds[store.id]);
               const avatarUrl =
                 store.avatar_path || store.avatar_url
                   ? getProfileImageUrl(store.avatar_path || store.avatar_url)
@@ -1257,18 +1201,8 @@ const maxAttachments =
                   style={[
                     styles.storeCard,
                     active && styles.storeCardActive,
-                    alreadyRequested && styles.storeCardLocked,
                   ]}
                   onPress={() => {
-                    if (alreadyRequested) {
-                      setMessage(
-                        SIMPLE_AS_MODE
-                          ? '이미 이 가게에 진행 중인 문의가 있습니다. 기존 문의가 종료된 뒤 새로 신청할 수 있습니다.'
-                          : '이미 이 가게에 진행 중인 견적문의가 있습니다. 기존 문의가 종료된 뒤 새로 신청할 수 있습니다.'
-                      );
-                      return;
-                    }
-
                     setSelectedStoreId(active ? null : store.id);
                     setSelectedStaffUserId(null);
                     setMessage('');
@@ -1294,11 +1228,6 @@ const maxAttachments =
                     <View style={styles.selectedBadge}>
                       <Ionicons name="checkmark" size={13} color="#fff" />
                       <Text style={styles.selectedBadgeText}>선택됨</Text>
-                    </View>
-                  ) : alreadyRequested ? (
-                    <View style={styles.requestedBadge}>
-                      <Ionicons name="document-text-outline" size={13} color={theme.text} />
-                      <Text style={styles.requestedBadgeText}>신청됨</Text>
                     </View>
                   ) : null}
                 </TouchableOpacity>
@@ -1531,9 +1460,6 @@ function createStyles(theme: AsPalette) {
     borderColor: theme.primary,
     backgroundColor: theme.primarySoft,
   },
-  storeCardLocked: {
-    opacity: 0.72,
-  },
   storeAvatar: {
     width: 44,
     height: 44,
@@ -1558,17 +1484,6 @@ function createStyles(theme: AsPalette) {
     gap: 3,
   },
   selectedBadgeText: { color: theme.primaryText, fontSize: 11, fontWeight: '900' },
-  requestedBadge: {
-    alignSelf: 'flex-start',
-    borderRadius: 999,
-    backgroundColor: theme.surfaceSoft,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-  },
-  requestedBadgeText: { color: theme.text, fontSize: 11, fontWeight: '900' },
   staffSelectBox: {
     borderTopWidth: 1,
     borderTopColor: theme.border,

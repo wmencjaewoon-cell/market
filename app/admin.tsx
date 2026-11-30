@@ -18,6 +18,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import AttachmentGallery from '../components/AttachmentGallery';
 import InquiryAsAnalysis from '../components/InquiryAsAnalysis';
 import { getEstimateNotificationRoute, normalizeEstimateRequestId } from '../lib/estimateNotificationRoute';
+import { deleteAdminEstimateRequest } from '../lib/adminAsAiHistory';
 import { getStoreCategoryLabel } from '../lib/storeCategories';
 import { supabase } from '../lib/supabase';
 
@@ -167,6 +168,7 @@ type StoreVerificationRequest = {
 
 type AdminEstimateRequest = {
   id: number;
+  ai_analysis_id: string | null;
   user_id: string | null;
   category: string;
   applicant_name: string | null;
@@ -461,6 +463,7 @@ export default function AdminScreen() {
   const [storeRequests, setStoreRequests] = useState<StoreVerificationRequest[]>([]);
   const [estimateRequests, setEstimateRequests] = useState<AdminEstimateRequest[]>([]);
   const [expandedEstimateId, setExpandedEstimateId] = useState<number | null>(targetEstimateId);
+  const [deletingEstimateId, setDeletingEstimateId] = useState<number | null>(null);
   const [verifiedStores, setVerifiedStores] = useState<VerifiedStoreOption[]>([]);
   const [authActivityLogs, setAuthActivityLogs] = useState<AdminAuthActivityLog[]>([]);
 
@@ -564,7 +567,7 @@ const goToListingDetail = (listingId: number) => {
     // 알림에서 연 문의는 최근 80건 밖의 오래된 문의도 ID로 직접 조회한다.
     let estimateQuery = supabase
       .from('estimate_requests')
-      .select('id, user_id, category, applicant_name, applicant_phone, region, address, title, description, status, routing_status, fallback_destination, preferred_store_user_id, assigned_store_user_id, created_at, estimate_request_images(image_path, sort_order)');
+      .select('id, ai_analysis_id, user_id, category, applicant_name, applicant_phone, region, address, title, description, status, routing_status, fallback_destination, preferred_store_user_id, assigned_store_user_id, created_at, estimate_request_images(image_path, sort_order)');
     if (targetEstimateId) estimateQuery = estimateQuery.eq('id', targetEstimateId);
 
     const [
@@ -1367,6 +1370,24 @@ const goToListingDetail = (listingId: number) => {
     await loadAdminData();
   };
 
+  const deleteEstimateRequest = async (item: AdminEstimateRequest) => {
+    if (deletingEstimateId === item.id) return;
+    const ok = await confirmAdminAction(
+      '문의·견적 신청 삭제',
+      `#${item.id} “${item.title}” 신청과 첨부파일을 영구 삭제할까요? 이미 견적서나 현장으로 전환됐다면 해당 연결 데이터도 함께 삭제될 수 있습니다.`
+    );
+    if (!ok) return;
+    setDeletingEstimateId(item.id);
+    try {
+      await deleteAdminEstimateRequest(item.id);
+      setEstimateRequests(previous => previous.filter(request => request.id !== item.id));
+      if (expandedEstimateId === item.id) setExpandedEstimateId(null);
+      showAdminAlert('삭제 완료', '문의·견적 신청을 삭제했습니다.');
+    } catch (error: any) {
+      showAdminAlert('문의·견적 신청 삭제 실패', error?.message || '삭제하지 못했습니다.');
+    } finally { setDeletingEstimateId(null); }
+  };
+
   const reportReasons = useMemo(() => {
   return Array.from(new Set(reports.map((item) => item.reason).filter(Boolean)));
 }, [reports]);
@@ -1500,6 +1521,9 @@ const filteredStoreRequests = useMemo(() => {
         <View style={styles.tabRow}>
           <TouchableOpacity style={styles.tabBtn} accessibilityRole="button" onPress={() => router.push('/admin/as-guides' as any)}>
             <Text style={styles.tabText}>AI 셀프 가이드</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.tabBtn} accessibilityRole="button" onPress={() => router.push('/admin/as-ai-history' as any)}>
+            <Text style={styles.tabText}>AI 사용내역</Text>
           </TouchableOpacity>
           {[
             ['overview', '요약'],
@@ -1929,6 +1953,9 @@ const filteredStoreRequests = useMemo(() => {
           <Text style={styles.metaText}>
             라우팅: {item.routing_status || 'admin_pending'} · {item.fallback_destination || 'designwish'}
           </Text>
+          <Text style={styles.metaText}>
+            AI 분석 연결: {item.ai_analysis_id ? `연결됨 (${item.ai_analysis_id})` : '일반 문의·견적 신청'}
+          </Text>
           <TouchableOpacity
             style={styles.secondaryBtn}
             onPress={() => setExpandedEstimateId((current) => current === item.id ? null : item.id)}
@@ -1943,6 +1970,13 @@ const filteredStoreRequests = useMemo(() => {
               <Text style={styles.secondaryText}>배정 해제</Text>
             </TouchableOpacity>
           ) : null}
+          <TouchableOpacity
+            style={[styles.dangerBtn, deletingEstimateId === item.id && styles.disabledBtn]}
+            disabled={deletingEstimateId === item.id}
+            onPress={() => void deleteEstimateRequest(item)}
+          >
+            <Text style={styles.dangerText}>{deletingEstimateId === item.id ? '삭제 중...' : '문의·견적 신청 삭제'}</Text>
+          </TouchableOpacity>
 
           <Text style={styles.itemText}>가게 배정</Text>
           {verifiedStores.length === 0 ? <Text style={styles.desc}>배정 가능한 인증 가게가 없습니다.</Text> : null}

@@ -1,5 +1,5 @@
 // Shared, dependency-free contract: the app renders only the server's policy-filtered result.
-export const AS_ANALYSIS_VERSION = 2;
+export const AS_ANALYSIS_VERSION = 3;
 export const AS_CONSENT_VERSION = '2026-09-28';
 export const AS_MEDIA_BUCKET = 'as-analysis-media';
 export const AS_MAX_IMAGES = 5;
@@ -114,6 +114,19 @@ export type AsModelResult = {
   clarification?: AsClarification | null;
 
   limitations: string[];
+
+  /*
+  * complex / expert_required 결과에서
+  * 직접 수리 절차 대신 제공하는 안내입니다.
+  */
+  safe_checks: string[];
+
+  professional_checks: string[];
+
+  likely_parts: string[];
+
+  professional_tools: string[];
+  repair_overview: string[];
 
   /*
    * 저위험 셀프수리일 때만 사용한다.
@@ -617,6 +630,49 @@ export function parseModelResult(
           data.limitations,
         ),
 
+      safe_checks:
+        texts(
+          data.safe_checks,
+          6,
+          300,
+        ),
+
+      professional_checks:
+        texts(
+          data.professional_checks,
+          8,
+          300,
+        ),
+
+      likely_parts:
+        texts(
+          data.likely_parts,
+          8,
+          160,
+        ),
+
+      professional_tools:
+        Array.isArray(
+          data.professional_tools,
+        )
+          ? texts(
+              data.professional_tools,
+              8,
+              160,
+            )
+          : [],
+
+      repair_overview:
+        Array.isArray(
+          data.repair_overview,
+        )
+          ? texts(
+              data.repair_overview,
+              5,
+              600,
+            )
+          : [],
+
       tools:
         texts(
           data.tools,
@@ -726,6 +782,16 @@ export function safetyOnlyResult(
       '이 안내는 위험 분류이며 고장 원인을 확정한 진단이 아닙니다.',
     ],
 
+    safe_checks: [],
+
+    professional_checks: [],
+
+    likely_parts: [],
+
+    professional_tools: [],
+
+    repair_overview: [],
+
     tools: [],
 
     parts: [],
@@ -733,7 +799,7 @@ export function safetyOnlyResult(
     repair_steps: [],
 
     stop_conditions: [],
-
+    
     diy_possible:
       false,
 
@@ -819,6 +885,15 @@ function hasForbiddenProcedure(
       .test(
         procedureText,
       )
+  );
+}
+
+function hasForbiddenSafeCheck(
+  value: string,
+): boolean {
+  return (
+    /가스|LPG|분전반|배전반|차단기.{0,8}내부|콘센트.{0,8}내부|전선|배선|누전|감전|220V|보일러.{0,10}(내부|연소|가스)|벽.{0,10}내부|매립.{0,10}배관|구조체|기둥.{0,10}(균열|갈라|금)|보.{0,10}(균열|갈라|금)|천장.{0,10}(누수|처짐)|화재|연기|불꽃|탄.{0,4}냄새|대량.{0,4}누수|침수|분해|해체|뜯어/i
+      .test(value)
   );
 }
 
@@ -1141,6 +1216,42 @@ if (
         ? 'unknown'
         : model.risk_level;
 
+  const advisoryAllowed =
+    action === 'complex'
+    || action === 'expert_required';
+
+  const safeChecks =
+    advisoryAllowed
+    && !safetyUncertain
+    && finalRiskLevel !== 'high'
+      ? model.safe_checks.filter(
+          item =>
+            !hasForbiddenSafeCheck(
+              item,
+            ),
+        )
+      : [];
+
+  const professionalChecks =
+    advisoryAllowed
+      ? model.professional_checks
+      : [];
+
+  const likelyParts =
+    advisoryAllowed
+      ? model.likely_parts
+      : [];
+
+  const professionalTools =
+    action === 'complex'
+      ? model.professional_tools
+      : [];
+
+  const repairOverview =
+    action === 'complex'
+      ? model.repair_overview
+      : [];
+
 
   return {
     ...descriptive,
@@ -1166,6 +1277,22 @@ if (
         : descriptive.observations,
 
     limitations,
+
+    safe_checks:
+      safeChecks,
+
+    professional_checks:
+      professionalChecks,
+
+    likely_parts:
+      likelyParts,
+
+    professional_tools:
+      professionalTools,
+
+    repair_overview:
+      repairOverview,
+
 
     reason:
       procedureBlocked
@@ -1411,6 +1538,73 @@ export const AS_MODEL_SCHEMA = {
       },
     },
 
+    safe_checks: {
+  type:
+    'array',
+
+  maxItems:
+    6,
+
+  items: {
+    type:
+      'string',
+  },
+},
+
+professional_checks: {
+  type:
+    'array',
+
+  maxItems:
+    8,
+
+  items: {
+    type:
+      'string',
+  },
+},
+
+likely_parts: {
+  type:
+    'array',
+
+  maxItems:
+    8,
+
+  items: {
+    type:
+      'string',
+  },
+},
+
+professional_tools: {
+  type:
+    'array',
+
+  maxItems:
+    8,
+
+  items: {
+    type:
+      'string',
+  },
+},
+
+repair_overview: {
+  type:
+    'array',
+
+  maxItems:
+    5,
+
+  items: {
+    type:
+      'string',
+  },
+},
+
+
+
     tools: {
       type:
         'array',
@@ -1477,22 +1671,27 @@ export const AS_MODEL_SCHEMA = {
   },
 
   required: [
-    'issue_area',
-    'problem_summary',
-    'observations',
-    'possible_causes',
-    'hazards',
-    'safety_uncertain',
-    'risk_level',
-    'recommended_action',
-    'repairability',
-    'reason',
-    'follow_up_questions',
-    'limitations',
-    'tools',
-    'parts',
-    'repair_steps',
-    'stop_conditions',
-    'guide_key',
-  ],
+  'issue_area',
+  'problem_summary',
+  'observations',
+  'possible_causes',
+  'hazards',
+  'safety_uncertain',
+  'risk_level',
+  'recommended_action',
+  'repairability',
+  'reason',
+  'follow_up_questions',
+  'limitations',
+  'safe_checks',
+  'professional_checks',
+  'likely_parts',
+  'professional_tools',
+  'repair_overview',
+  'tools',
+  'parts',
+  'repair_steps',
+  'stop_conditions',
+  'guide_key',
+],
 };

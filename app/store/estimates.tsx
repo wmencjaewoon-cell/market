@@ -353,6 +353,8 @@ export default function StoreEstimatesScreen() {
   const [openingChatId, setOpeningChatId] = useState<number | null>(null);
   const [completingEstimateId, setCompletingEstimateId] = useState<number | null>(null);
   const [deletingEstimateId, setDeletingEstimateId] = useState<number | null>(null);
+  const [blockedUserIds, setBlockedUserIds] = useState<Set<string>>(new Set());
+  const [blockingUserId, setBlockingUserId] = useState<string | null>(null);
 
   /**
    * 견적관리 화면에 필요한 원본 요청, 상태 row, 견적서 row, 첨부파일을 한 번에 구성한다.
@@ -432,6 +434,7 @@ export default function StoreEstimatesScreen() {
       setQuoteDrafts({});
       setAddressDrafts({});
       setStaffMembers([]);
+      setBlockedUserIds(new Set());
       setLoading(false);
       return;
     }
@@ -520,11 +523,13 @@ export default function StoreEstimatesScreen() {
       setAttachmentRows({});
       setQuoteDrafts({});
       setAddressDrafts({});
+      setBlockedUserIds(new Set());
       setLoading(false);
       return;
     }
 
-    const [statusResult, quoteResult] = await Promise.all([
+    const requesterIds = [...new Set(nextRequests.map((item: any) => item.user_id).filter(Boolean))];
+    const [statusResult, quoteResult, blockResult] = await Promise.all([
       nextEstimateReadOnly
         ? Promise.resolve({ data: [], error: null })
         : supabase
@@ -548,7 +553,16 @@ export default function StoreEstimatesScreen() {
         `)
         .eq('store_user_id', nextEffectiveStoreId)
         .in('estimate_request_id', requestIds),
+      nextEstimateReadOnly || requesterIds.length === 0
+        ? Promise.resolve({ data: [], error: null })
+        : supabase
+            .from('store_inquiry_blocks')
+            .select('blocked_user_id')
+            .eq('store_user_id', nextEffectiveStoreId)
+            .in('blocked_user_id', requesterIds),
     ]);
+
+    setBlockedUserIds(new Set((blockResult.data || []).map((row: any) => row.blocked_user_id)));
 
     const nextStatuses = Object.fromEntries(
       (statusResult.data || []).map((item: any) => [Number(item.estimate_request_id), item])
@@ -833,6 +847,49 @@ export default function StoreEstimatesScreen() {
       ...prev,
       [requestId]: data,
     }));
+  };
+
+  const toggleInquiryBlock = async (request: any) => {
+    if (!effectiveStoreId || !canAssignStaff || !request?.user_id || blockingUserId) return;
+
+    const targetUserId = String(request.user_id);
+    const blocked = blockedUserIds.has(targetUserId);
+    const requesterProfile = Array.isArray(request.profiles) ? request.profiles[0] : request.profiles;
+    const requesterName = request.applicant_name || requesterProfile?.display_name || '이 사용자';
+    const confirmed = await confirmEstimateLifecycleAction(
+      blocked ? '문의 차단 해제' : '문의 차단',
+      blocked
+        ? `${requesterName}님이 다시 이 가게에 문의할 수 있게 할까요?`
+        : `${requesterName}님은 앞으로 이 가게에 새 문의를 남길 수 없습니다. 기존 문의 기록은 유지됩니다.`,
+      blocked ? '해제' : '차단'
+    );
+    if (!confirmed) return;
+
+    setBlockingUserId(targetUserId);
+    const { error } = await supabase.rpc('set_store_inquiry_block', {
+      p_store_user_id: effectiveStoreId,
+      p_blocked_user_id: targetUserId,
+      p_blocked: !blocked,
+      p_reason: blocked ? null : '반복·악의적 문의',
+    });
+    setBlockingUserId(null);
+
+    if (error) {
+      Alert.alert('문의 차단 실패', error.message.includes('schema cache')
+        ? '최신 Supabase 마이그레이션을 먼저 적용해 주세요.'
+        : error.message);
+      return;
+    }
+
+    setBlockedUserIds((previous) => {
+      const next = new Set(previous);
+      if (blocked) next.delete(targetUserId);
+      else next.add(targetUserId);
+      return next;
+    });
+    Alert.alert(blocked ? '차단 해제' : '문의 차단', blocked
+      ? '다시 이 가게에 문의할 수 있습니다.'
+      : '앞으로 이 가게에 새 문의를 남길 수 없습니다.');
   };
 
   /**
@@ -1668,6 +1725,8 @@ export default function StoreEstimatesScreen() {
                   const applicantPhone =
                     item.applicant_phone || requesterProfile?.phone || '전화번호 미입력';
                   const quoteTitle = draft.quoteTitle ?? quoteRows[requestId]?.title ?? item.title;
+                  const requesterBlocked = blockedUserIds.has(String(item.user_id));
+                  const changingRequesterBlock = blockingUserId === String(item.user_id);
 
                   if (!selectedRequestId) {
                     return (
@@ -1734,6 +1793,37 @@ export default function StoreEstimatesScreen() {
                           </Text>
                         </View>
                       </View>
+
+                      {canAssignStaff ? (
+                        <View style={styles.blockNotice}>
+                          <View style={styles.blockNoticeText}>
+                            <Text style={styles.blockNoticeTitle}>
+                              {requesterBlocked ? '이 가게에서 차단된 사용자' : '반복·악의적 문의 차단'}
+                            </Text>
+                            <Text style={styles.blockNoticeDescription}>
+                              {requesterBlocked
+                                ? '차단을 해제하기 전까지 이 가게에 새 문의를 남길 수 없습니다.'
+                                : '차단해도 기존 문의와 상담 기록은 유지됩니다.'}
+                            </Text>
+                          </View>
+                          <TouchableOpacity
+                            style={[styles.blockUserButton, requesterBlocked && styles.unblockUserButton]}
+                            onPress={() => void toggleInquiryBlock(item)}
+                            disabled={changingRequesterBlock}
+                          >
+                            {changingRequesterBlock
+                              ? <ActivityIndicator size="small" color={requesterBlocked ? '#166534' : '#991b1b'} />
+                              : <Ionicons
+                                  name={requesterBlocked ? 'lock-open-outline' : 'ban-outline'}
+                                  size={17}
+                                  color={requesterBlocked ? '#166534' : '#991b1b'}
+                                />}
+                            <Text style={requesterBlocked ? styles.unblockUserButtonText : styles.blockUserButtonText}>
+                              {changingRequesterBlock ? '처리 중...' : requesterBlocked ? '차단 해제' : '문의 차단'}
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                      ) : null}
 
                       <View style={styles.addressEditBox}>
                         <Text style={styles.addressEditTitle}>현장 주소</Text>
@@ -2374,6 +2464,33 @@ const styles = StyleSheet.create({
   },
   addressSaveText: { color: '#166534', fontSize: 13, fontWeight: '900' },
   bodyText: { color: '#374151', fontSize: 14, lineHeight: 21 },
+  blockNotice: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#fecaca',
+    backgroundColor: '#fef2f2',
+    padding: 12,
+    gap: 10,
+  },
+  blockNoticeText: { gap: 4 },
+  blockNoticeTitle: { color: '#991b1b', fontSize: 13, fontWeight: '900' },
+  blockNoticeDescription: { color: '#7f1d1d', fontSize: 12, lineHeight: 18, fontWeight: '700' },
+  blockUserButton: {
+    minHeight: 40,
+    alignSelf: 'flex-start',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#fecaca',
+    backgroundColor: '#fff',
+    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  unblockUserButton: { borderColor: '#bbf7d0', backgroundColor: '#ecfdf5' },
+  blockUserButtonText: { color: '#991b1b', fontSize: 13, fontWeight: '900' },
+  unblockUserButtonText: { color: '#166534', fontSize: 13, fontWeight: '900' },
   backBtn: {
     alignSelf: 'flex-start',
     minHeight: 36,

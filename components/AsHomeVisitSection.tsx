@@ -15,12 +15,28 @@ type Props = {
   navigate: (href: Href) => void;
 };
 
+const SCHEDULE_STATUS_LABELS: Record<string, string> = {
+  scheduled: '예정',
+  in_progress: '진행중',
+};
+
+function formatVisitDate(visit: AsHomeVisit) {
+  const dateOptions: Intl.DateTimeFormatOptions = {
+    month: 'long', day: 'numeric', weekday: 'short',
+    ...(visit.hasTime ? { hour: 'numeric', minute: '2-digit' } : {}),
+  };
+  const start = new Date(visit.appointmentAt).toLocaleString('ko-KR', dateOptions);
+  if (!visit.endAt) return start;
+  const end = new Date(visit.endAt).toLocaleString('ko-KR', dateOptions);
+  return `${start} ~ ${end}`;
+}
+
 export default function AsHomeVisitSection({ theme, loggedIn, loading, failed, visits, onRetry, navigate }: Props) {
   const styles = useMemo(() => createStyles(theme), [theme]);
-  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [selectedVisitId, setSelectedVisitId] = useState<string | null>(null);
   const [calling, setCalling] = useState(false);
   const callInFlight = useRef(false);
-  const index = Math.max(0, visits.findIndex(visit => visit.roomId === selectedRoomId));
+  const index = Math.max(0, visits.findIndex(visit => visit.id === selectedVisitId));
   const visit = visits[index];
   const ready = loggedIn && !loading && !failed && visit;
 
@@ -45,16 +61,14 @@ export default function AsHomeVisitSection({ theme, loggedIn, loading, failed, v
       <View style={styles.icon}><Ionicons name="notifications-outline" size={21} color="#fff" /></View>
       <View style={styles.flex}>
         <Text style={styles.label}>{ready ? '방문 예약 진행중' : '방문 예약'}</Text>
-        {ready ? <Text style={styles.date}>{new Date(visit.appointmentAt).toLocaleString('ko-KR', {
-          month: 'long', day: 'numeric', weekday: 'short', hour: 'numeric', minute: '2-digit',
-        })}</Text> : null}
+        {ready ? <Text style={styles.date}>{formatVisitDate(visit)}</Text> : null}
       </View>
       {ready && visits.length > 1 ? <View style={styles.pager}>
-        <TouchableOpacity style={styles.pagerButton} accessibilityRole="button" accessibilityLabel="이전 방문 일정" disabled={index === 0} accessibilityState={{ disabled: index === 0 }} onPress={() => setSelectedRoomId(visits[index - 1].roomId)}>
+        <TouchableOpacity style={styles.pagerButton} accessibilityRole="button" accessibilityLabel="이전 방문 일정" disabled={index === 0} accessibilityState={{ disabled: index === 0 }} onPress={() => setSelectedVisitId(visits[index - 1].id)}>
           <Ionicons name="chevron-back" size={18} color={index === 0 ? theme.textMuted : theme.primary} />
         </TouchableOpacity>
         <Text style={styles.count}>{index + 1}/{visits.length}</Text>
-        <TouchableOpacity style={styles.pagerButton} accessibilityRole="button" accessibilityLabel="다음 방문 일정" disabled={index === visits.length - 1} accessibilityState={{ disabled: index === visits.length - 1 }} onPress={() => setSelectedRoomId(visits[index + 1].roomId)}>
+        <TouchableOpacity style={styles.pagerButton} accessibilityRole="button" accessibilityLabel="다음 방문 일정" disabled={index === visits.length - 1} accessibilityState={{ disabled: index === visits.length - 1 }} onPress={() => setSelectedVisitId(visits[index + 1].id)}>
           <Ionicons name="chevron-forward" size={18} color={index === visits.length - 1 ? theme.textMuted : theme.primary} />
         </TouchableOpacity>
       </View> : null}
@@ -68,7 +82,12 @@ export default function AsHomeVisitSection({ theme, loggedIn, loading, failed, v
         <TouchableOpacity style={styles.secondary} accessibilityRole="button" accessibilityLabel="방문 일정 다시 불러오기" onPress={onRetry}><Ionicons name="refresh" size={18} color={theme.primary} /><Text style={styles.secondaryText}>다시 시도</Text></TouchableOpacity>
       </> : visit ? <>
         <Text style={styles.title}>{visit.title}</Text>
-        <View style={styles.statusRow}><Text style={styles.status}>일정 제안</Text><Text style={styles.muted}>{visit.storeName}</Text></View>
+        <View style={styles.statusRow}>
+          <Text style={styles.status}>{visit.kind === 'site_check'
+            ? '현장 확인'
+            : `현장 일정${visit.scheduleStatus ? ` · ${SCHEDULE_STATUS_LABELS[visit.scheduleStatus] || visit.scheduleStatus}` : ''}`}</Text>
+          <Text style={styles.muted}>{[visit.projectName, visit.storeName].filter(Boolean).join(' · ')}</Text>
+        </View>
         <View style={styles.actions}>
           <TouchableOpacity style={[styles.secondary, (!visit.storePhone || calling) && styles.disabled]} accessibilityRole="button" accessibilityLabel={visit.storePhone ? `${visit.storeName} 전화 연결` : '연락처 미등록'} accessibilityState={{ disabled: !visit.storePhone || calling }} disabled={!visit.storePhone || calling} onPress={() => void callStore()}>
             <Ionicons name="call-outline" size={18} color={theme.primary} /><Text style={styles.secondaryText}>{visit.storePhone ? '전화 연결' : '연락처 미등록'}</Text>

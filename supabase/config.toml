@@ -114,3 +114,17 @@ enabled = true
 verify_jwt = false
 import_map = "./functions/nearby-as-places/deno.json"
 entrypoint = "./functions/nearby-as-places/index.ts"
+
+[functions.admin-as-ai-history]
+enabled = true
+# Every action verifies the JWT and active profiles.role = 'admin' inside the handler.
+verify_jwt = false
+import_map = "./functions/admin-as-ai-history/deno.json"
+entrypoint = "./functions/admin-as-ai-history/index.ts"
+
+[functions.complete-as-ai-analysis]
+enabled = true
+# X-WMENC-AI-SECRET is checked inside the server-to-server callback handler.
+verify_jwt = false
+import_map = "./functions/complete-as-ai-analysis/deno.json"
+entrypoint = "./functions/complete-as-ai-analysis/index.ts"

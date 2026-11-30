@@ -7,8 +7,18 @@ import { supabase } from '../lib/supabase';
 
 export default function AsAnalysisResult({ result }: { result: AnalysisResult }) {
   const theme = useAppTheme();
+
+  console.log(
+    'AS RESULT repair_overview:',
+    result.repair_overview,
+  );
   const [approvedGuide, setApprovedGuide] = useState<string | null>(null);
   const guideRevision = result.guide ? `${result.guide.key}:${result.guide.reviewed_at}` : null;
+  const isSelfRepair = result.recommended_action === 'self_repair';
+  const isComplex = result.recommended_action === 'complex';
+  const needsProfessional =
+    result.recommended_action === 'complex' ||
+    result.recommended_action === 'expert_required';
   useEffect(() => {
     let active = true;
     setApprovedGuide(null);
@@ -34,12 +44,39 @@ export default function AsAnalysisResult({ result }: { result: AnalysisResult })
     text: { flex: 1, color: theme.text, fontSize: 14, lineHeight: 23 },
     emergency: { minHeight: 48, flexDirection: 'row', gap: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.danger, padding: 12, borderRadius: 6 },
   }), [theme]);
-  const list = (title: string, items: string[], numbered = false) => items.length ? (
+  const list = (
+  title: string,
+  items: string[] | null | undefined,
+  numbered = false,
+) => {
+  if (!Array.isArray(items) || items.length === 0) {
+    return null;
+  }
+
+  return (
     <View style={styles.section}>
       <Text style={styles.label}>{title}</Text>
-      {items.map((item, index) => <View key={`${title}-${index}`} style={styles.row}><Text style={styles.bullet}>{numbered ? `${index + 1}.` : '-'}</Text><Text style={styles.text} selectable>{item}</Text></View>)}
+
+      {items.map((item, index) => (
+        <View
+          key={`${title}-${index}`}
+          style={styles.row}
+        >
+          <Text style={styles.bullet}>
+            {numbered ? `${index + 1}.` : '-'}
+          </Text>
+
+          <Text
+            style={styles.text}
+            selectable
+          >
+            {item}
+          </Text>
+        </View>
+      ))}
     </View>
-  ) : null;
+  );
+};
   return (
     <View style={styles.root} testID="as-analysis-result">
       <Text style={styles.muted}>{result.source === 'safety_policy' ? '위험 확인 결과 · AI 미분석' : 'AI 사전 분석 · 확정 진단 아님'}</Text>
@@ -62,9 +99,52 @@ export default function AsAnalysisResult({ result }: { result: AnalysisResult })
         <Ionicons name="call-outline" size={20} color="#fff" /><Text style={[styles.label, { color: '#fff' }]}>긴급 위험 시 119</Text>
       </TouchableOpacity> : null}
       {list('관찰한 내용', result.observations)}
-      {list('예상 원인', result.possible_causes)}
-      {result.repairability !== 'unknown' ? <Text style={styles.muted}>{result.repairability === 'replacement_possible' ? '부품 교체로 해결될 가능성이 있습니다. 규격·호환성과 실제 손상 상태는 별도 확인이 필요합니다.' : '수리로 해결될 가능성이 있습니다. 실제 상태에 따라 작업 범위가 달라질 수 있습니다.'}</Text> : null}
-      {list('추가 확인이 필요한 내용', result.follow_up_questions)}
+
+{list('예상 원인', result.possible_causes)}
+
+{result.repairability !== 'unknown' ? (
+  <Text style={styles.muted}>
+    {result.repairability === 'replacement_possible'
+      ? '부품 교체로 해결될 가능성이 있습니다. 규격·호환성과 실제 손상 상태는 별도 확인이 필요합니다.'
+      : '수리로 해결될 가능성이 있습니다. 실제 상태에 따라 작업 범위가 달라질 수 있습니다.'}
+  </Text>
+) : null}
+
+{list(
+  '안전하게 확인할 수 있는 내용',
+  result.safe_checks,
+  true,
+)}
+
+{list(
+  '전문가가 확인할 부분',
+  result.professional_checks,
+)}
+
+{isComplex
+  ? list(
+      '예상되는 수리 과정',
+      result.repair_overview,
+      true,
+    )
+  : null}
+
+{isComplex
+  ? list(
+      '전문가 작업 시 예상되는 공구·준비물',
+      result.professional_tools,
+    )
+  : null}
+
+{list(
+  '예상되는 부품·자재',
+  result.likely_parts,
+)}
+
+{list(
+  '추가 확인이 필요한 내용',
+  result.follow_up_questions,
+)}
       {result.recommended_action === 'self_repair' &&
 result.procedure_source === 'guide' &&
 result.guide &&

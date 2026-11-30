@@ -60,7 +60,7 @@ export default function AsHomeScreen() {
     setReviewsFailed(false);
     const [inquiry, feedback, regions, visits] = await Promise.allSettled([
       userId ? supabase.from('estimate_requests').select('id, title, created_at', { count: 'exact' })
-        .eq('user_id', userId).order('created_at', { ascending: false }).limit(1).maybeSingle() : Promise.resolve(null),
+        .eq('user_id', userId).or('status.is.null,status.neq.hidden').order('created_at', { ascending: false }).limit(1).maybeSingle() : Promise.resolve(null),
       SHOW_AS_HOME_REVIEWS ? fetchAsHomeReviews() : Promise.resolve([] as AsHomeReview[]),
       Promise.all([fetchMyRegions(), fetchMyRegionSettings()]),
       userId ? fetchAsHomeVisits(userId) : Promise.resolve([] as AsHomeVisit[]),

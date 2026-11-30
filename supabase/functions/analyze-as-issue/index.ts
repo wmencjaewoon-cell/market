@@ -3,18 +3,10 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.4';
 import {
   AS_MEDIA_BUCKET,
   AS_MIME_EXTENSIONS,
-  applyAsSafetyPolicy,
   inputSafetyResult,
   parseAnalysisInput,
   type AsAnalysisRecord,
-  type AsGuide,
 } from '../_shared/asAnalysis.ts';
-
-// 기존 Gemini 파일에 들어 있던 파일 시그니처 검증 함수만 재사용합니다.
-// Gemini API 자체는 더 이상 사용하지 않습니다.
-import {
-  mediaSignatureMatches,
-} from '../_shared/asGemini.ts';
 
 
 const cors = {
@@ -916,23 +908,6 @@ if (
     }
 
 
-    // ==========================================
-    // 최대 분석 시간
-    // ==========================================
-
-    const controller =
-      new AbortController();
-
-
-    const timeout =
-      setTimeout(
-        () =>
-          controller.abort(),
-
-        105000,
-      );
-
-
     try {
 
       // ========================================
@@ -1024,48 +999,6 @@ if (
 
 
         // ======================================
-        // 검수된 수리 가이드
-        // ======================================
-
-        const {
-          data:
-            guides,
-
-          error:
-            guidesError,
-
-        } =
-          await db
-            .from(
-              'as_repair_guides',
-            )
-            .select('*')
-            .eq(
-              'status',
-              'published',
-            )
-            .not(
-              'reviewed_at',
-              'is',
-              null,
-            )
-            .not(
-              'reviewed_by',
-              'is',
-              null,
-            );
-
-
-        if (
-          guidesError
-        ) {
-          throw new Error(
-            '검수된 가이드를 확인하지 못했습니다. 상담으로 확인해 주세요.',
-          );
-        }
-
-
-        // ======================================
         // FastAPI에 전달할 Signed URL 목록
         // ======================================
 
@@ -1083,11 +1016,6 @@ if (
           const item
           of media
         ) {
-
-          controller
-            .signal
-            .throwIfAborted();
-
 
           // ------------------------------------
           // 짧은 시간만 유효한 비공개 파일 URL
@@ -1118,67 +1046,6 @@ if (
           ) {
             throw new Error(
               '첨부 업로드가 완료되지 않았습니다. 다시 시도해 주세요.',
-            );
-          }
-
-
-          // ------------------------------------
-          // 실제 업로드 파일 검증
-          // ------------------------------------
-
-          const downloaded =
-            await fetch(
-              signed.signedUrl,
-              {
-                signal:
-                  controller.signal,
-              },
-            );
-
-
-          if (
-            !downloaded.ok
-          ) {
-            throw new Error(
-              '첨부파일을 불러오지 못했습니다. 다시 시도해 주세요.',
-            );
-          }
-
-
-          const blob =
-            await downloaded
-              .blob();
-
-
-          if (
-            blob.size
-              !== item.bytes
-          ) {
-            throw new Error(
-              '첨부파일의 실제 크기가 다릅니다. 파일을 다시 선택해 주세요.',
-            );
-          }
-
-
-          const headerBytes =
-            new Uint8Array(
-              await blob
-                .slice(
-                  0,
-                  64,
-                )
-                .arrayBuffer(),
-            );
-
-
-          if (
-            !mediaSignatureMatches(
-              headerBytes,
-              item.mime_type,
-            )
-          ) {
-            throw new Error(
-              '첨부파일의 실제 형식이 다릅니다. 파일을 다시 선택해 주세요.',
             );
           }
 
@@ -1221,7 +1088,7 @@ if (
 
           backendResponse =
             await fetch(
-              `${cleanBackendUrl}/analyze-supabase`,
+              `${cleanBackendUrl}/analyze-supabase/start`,
               {
                 method:
                   'POST',
@@ -1239,6 +1106,14 @@ if (
                     {
                       analysis_id:
                         id,
+
+                      user_id:
+                        user.id,
+
+                      lease_id:
+                        lease,
+
+                      model,
 
                       description:
                         input.description,
@@ -1263,20 +1138,11 @@ if (
                   ),
 
                 signal:
-                  controller.signal,
+                  AbortSignal.timeout(15000),
               },
             );
 
         } catch (error) {
-
-          if (
-            controller
-              .signal
-              .aborted
-          ) {
-            throw error;
-          }
-
 
           console.error(
             'WMENC AI backend connection failed',
@@ -1344,9 +1210,7 @@ if (
         }
 
 
-        // ======================================
-        // FastAPI JSON
-        // ======================================
+        // FastAPI는 Ollama 완료를 기다리지 않고 작업 접수만 응답한다.
 
         let backendData:
           Record<string, unknown>;
@@ -1367,42 +1231,19 @@ if (
         }
 
 
-        const raw =
-          backendData.result;
-
-
         if (
-          !raw
-          || typeof raw
-            !== 'object'
-          || Array.isArray(
-            raw,
-          )
+          backendResponse.status !== 202
+          || backendData.accepted !== true
+          || backendData.analysis_id !== id
         ) {
           throw new AiBackendError(
-            '자체 AI 서버에서 분석 결과를 받지 못했습니다.',
-            'AS_AI_BACKEND_EMPTY_RESULT',
+            '자체 AI 서버가 분석 작업을 접수하지 못했습니다.',
+            'AS_AI_BACKEND_NOT_ACCEPTED',
+            backendResponse.status,
           );
         }
 
-
-        // ======================================
-        // 핵심:
-        // Qwen 결과를 그대로 사용자에게 보내지 않고
-        // 기존 Supabase 안전정책을 반드시 거침
-        // ======================================
-
-        result =
-          applyAsSafetyPolicy(
-            input,
-
-            raw,
-
-            (
-              guides
-              ?? []
-            ) as AsGuide[],
-          );
+        return json({ analysis: publicRecord(row) });
       }
 
 
@@ -1501,13 +1342,7 @@ if (
 
 
       const message =
-        controller
-          .signal
-          .aborted
-
-          ? '분석 시간이 초과되었습니다. 잠시 후 다시 시도하거나 상담을 요청해 주세요.'
-
-          : error
+        error
             instanceof Error
 
             ? error.message
@@ -1593,11 +1428,6 @@ if (
         502,
       );
 
-    } finally {
-
-      clearTimeout(
-        timeout,
-      );
     }
   },
 );

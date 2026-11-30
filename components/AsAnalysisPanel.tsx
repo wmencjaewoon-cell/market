@@ -9,10 +9,12 @@ import { useAppTheme } from '../hooks/use-app-theme';
 import {
   AS_CONSENT_VERSION,
   AS_HAZARDS,
+  AsAnalysisPollingTimeoutError,
   AsAnalysisRequestError,
   clarifyAsAnalysis,
   getAnalysisStatus,
   inputSafetyResult,
+  pollAnalysisUntilComplete,
   runAsAnalysis,
   type AsAnalysisResult as AnalysisResult,
   type AsAnalysisRecord,
@@ -93,21 +95,23 @@ clarificationButtonText: {
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [needsNewAnalysis, setNeedsNewAnalysis] = useState(false);
   const [record, setRecord] = useState<AsAnalysisRecord | null>(null);
   const [policyAnswer, setPolicyAnswer] = useState<AnalysisResult | null>(null);
   const analysisId = useRef<string | null>(null);
   const locked = useRef(false);
   const mounted = useRef(true);
+  const polling = useRef<AbortController | null>(null);
   const safetyPreview = inputSafetyResult({ description, categories, symptoms, safety_answer: safety ?? 'unsure', hazards, media: [], consent_version: AS_CONSENT_VERSION });
-  const actionLabel = busy ? progress || '답변 준비 중...' : needsNewAnalysis ? '새 분석으로 질문하기' : error ? '다시 질문하기' : '질문하기';
+  const actionLabel = busy ? progress || '답변 준비 중...' : notice ? '결과 다시 확인' : needsNewAnalysis ? '새 분석으로 질문하기' : error ? '다시 질문하기' : '질문하기';
   const clarification =
   record?.result?.recommended_action === 'needs_more_info'
     ? record.result.clarification ?? null
     : null;
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; onBusy(false); }; }, [onBusy]);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; polling.current?.abort(); onBusy(false); }; }, [onBusy]);
 
-  const invalidate = () => { analysisId.current = null; setRecord(null); setPolicyAnswer(null); setError(''); setNeedsNewAnalysis(false); onResult(null); };
+  const invalidate = () => { polling.current?.abort(); polling.current = null; analysisId.current = null; setRecord(null); setPolicyAnswer(null); setError(''); setNotice(''); setNeedsNewAnalysis(false); onResult(null); };
   const analyze = async () => {
     if (locked.current || disabled || skipAI) return;
     if (!description.trim() && !symptoms.length) { setError('증상을 선택하거나 간단히 입력해 주세요.'); return; }
@@ -118,7 +122,7 @@ clarificationButtonText: {
     if (!consent) { setError('증상과 첨부파일(선택)의 AI 전송에 동의해 주세요.'); return; }
     Keyboard.dismiss();
     locked.current = true;
-    setBusy(true); onBusy(true); setError('');
+    setBusy(true); onBusy(true); setError(''); setNotice('');
     try {
       // New drafts do not spend an answer allowance, but may call the provider.
       // Restart only on an explicit press, never automatically after exhaustion.
@@ -147,13 +151,32 @@ clarificationButtonText: {
           onAnswered();
           return;
         }
+        if (previous?.status === 'processing') {
+          setProgress('AI가 사진과 영상을 분석하고 있습니다.');
+          const controller = new AbortController();
+          polling.current = controller;
+          const completed = await pollAnalysisUntilComplete(previous.id, { signal: controller.signal });
+          if (!mounted.current) return;
+          setRecord(completed);
+          if (!completed.result) throw new Error('저장된 답변을 불러오지 못했습니다.');
+          if (completed.result.recommended_action === 'needs_more_info') onResult(null);
+          else onResult(completed.id);
+          onAnswered();
+          return;
+        }
       }
       analysisId.current ??= Crypto.randomUUID();
-      const next = await runAsAnalysis({
+      let next = await runAsAnalysis({
         id: analysisId.current, assets,
         input: { home_id: homeId ?? null, description, categories, symptoms, safety_answer: safety, hazards, consent_version: AS_CONSENT_VERSION },
         onProgress: value => { if (mounted.current) setProgress(value); },
       });
+      if (next.status === 'processing') {
+        setProgress('AI가 사진과 영상을 분석하고 있습니다.');
+        const controller = new AbortController();
+        polling.current = controller;
+        next = await pollAnalysisUntilComplete(next.id, { signal: controller.signal });
+      }
       if (mounted.current) {
         setRecord(next);
         if (
@@ -171,16 +194,21 @@ clarificationButtonText: {
 
           onAnswered();
         }
-        else { onResult(null); setError(next.error_message || '답변이 아직 완료되지 않았습니다. 잠시 후 다시 확인해 주세요.'); }
+        else { onResult(null); setError(next.error_message || 'AI 분석을 완료하지 못했습니다.'); }
       }
     } catch (failure) {
       if (mounted.current) {
+        if (failure instanceof AsAnalysisPollingTimeoutError) {
+          setNotice(failure.message); setError(''); onResult(null); return;
+        }
+        if (failure instanceof Error && failure.name === 'AbortError') return;
         const restart = failure instanceof AsAnalysisRequestError && failure.needsNewAnalysis;
         setNeedsNewAnalysis(restart);
         setError(restart ? '이 분석은 더 이상 재시도할 수 없습니다. 새 분석으로 질문해 주세요. 실패한 분석은 이용 횟수에 포함되지 않습니다.'
           : failure instanceof Error ? failure.message : '분석에 실패했습니다. 다시 시도해 주세요.');
       }
     } finally {
+      polling.current = null;
       locked.current = false;
       if (mounted.current) { setBusy(false); onBusy(false); }
     }
@@ -203,11 +231,13 @@ clarificationButtonText: {
   locked.current = true;
   setBusy(true);
   onBusy(true);
-  setError('');
+  setError(''); setNotice('');
 
   try {
-    const next =
-      await clarifyAsAnalysis({
+    const current = await getAnalysisStatus(analysisId.current);
+    let next = current.status === 'processing'
+      ? current
+      : await clarifyAsAnalysis({
         id:
           analysisId.current,
 
@@ -220,6 +250,13 @@ clarificationButtonText: {
             }
           },
       });
+
+    if (next.status === 'processing') {
+      setProgress('AI가 사진과 영상을 분석하고 있습니다.');
+      const controller = new AbortController();
+      polling.current = controller;
+      next = await pollAnalysisUntilComplete(next.id, { signal: controller.signal });
+    }
 
     if (!mounted.current) {
       return;
@@ -257,6 +294,10 @@ clarificationButtonText: {
     );
   } catch (failure) {
     if (mounted.current) {
+      if (failure instanceof AsAnalysisPollingTimeoutError) {
+        setNotice(failure.message); setError(''); onResult(null); return;
+      }
+      if (failure instanceof Error && failure.name === 'AbortError') return;
       setError(
         failure instanceof Error
           ? failure.message
@@ -264,6 +305,7 @@ clarificationButtonText: {
       );
     }
   } finally {
+    polling.current = null;
     locked.current = false;
 
     if (mounted.current) {
@@ -307,6 +349,7 @@ clarificationButtonText: {
         <Text style={styles.buttonText}>{actionLabel}</Text>
       </TouchableOpacity> : null}
       {!skipAI && error ? <Text style={styles.error} accessibilityRole="alert">{error}</Text> : null}
+      {!skipAI && notice ? <Text style={styles.text} accessibilityLiveRegion="polite">{notice}</Text> : null}
       {!skipAI && error && analysisId.current && !needsNewAnalysis ? <TouchableOpacity style={styles.link} disabled={busy || disabled} accessibilityRole="button" accessibilityLabel="새 분석 준비" onPress={invalidate}><Ionicons name="refresh-outline" size={18} color={theme.primary} /><Text style={[styles.label, { color: theme.primary }]}>새 분석 준비</Text></TouchableOpacity> : null}
       {!skipAI && error ? <TouchableOpacity style={[styles.button, styles.secondary]} disabled={busy || disabled} accessibilityRole="button" accessibilityLabel="답변 없이 문의하기" onPress={() => { invalidate(); onConsult(); }}><Ionicons name="chatbubble-outline" size={19} color={theme.text} /><Text style={[styles.buttonText, { color: theme.text }]}>답변 없이 문의하기</Text></TouchableOpacity> : null}
       </> : null}
@@ -377,6 +420,7 @@ clarificationButtonText: {
             {error}
           </Text>
         ) : null}
+        {notice ? <Text style={styles.text} accessibilityLiveRegion="polite">{notice}</Text> : null}
       </View>
     ) : (
       <>
@@ -387,7 +431,13 @@ clarificationButtonText: {
           }
         />
 
-        {record?.id && record.result ? <NearbyAsPlaces analysisId={record.id} homeId={homeId} /> : null}
+        {record?.id && record.result ? (
+  <NearbyAsPlaces
+    analysisId={record.id}
+    homeId={homeId}
+    result={record.result}
+  />
+) : null}
 
         <TouchableOpacity
           style={styles.button}

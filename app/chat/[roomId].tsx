@@ -7,6 +7,7 @@ import { router, Stack, useFocusEffect, useLocalSearchParams } from 'expo-router
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActionSheetIOS,
+  ActivityIndicator,
   Alert,
   BackHandler,
   Dimensions,
@@ -364,6 +365,53 @@ function parseAppointmentDate(message: string) {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+type AppointmentResponseStatus = 'accepted' | 'declined';
+
+type AppointmentResponse = {
+  requestMessageId: string;
+  status: AppointmentResponseStatus;
+  appointmentDate: Date;
+};
+
+function makeAppointmentResponseMessage(
+  requestMessageId: string,
+  appointmentDate: Date,
+  status: AppointmentResponseStatus
+) {
+  return `${APPOINTMENT_RESPONSE_PREFIX}제안 ID: ${requestMessageId}\n약속 시간: ${formatAppointmentValue(
+    appointmentDate
+  )}\n상태: ${status}`;
+}
+
+function parseAppointmentResponse(message: string): AppointmentResponse | null {
+  if (!message.startsWith(APPOINTMENT_RESPONSE_PREFIX)) return null;
+
+  const requestIdMatch = message.match(/^📅 약속 응답\n제안 ID:\s*([^\n]+)$/m);
+  const dateMatch = message.match(/약속 시간:\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})/);
+  const statusMatch = message.match(/상태:\s*(accepted|declined)/);
+  if (!requestIdMatch || !dateMatch || !statusMatch) return null;
+
+  const appointmentDate = new Date(`${dateMatch[1]}T${dateMatch[2]}:00`);
+  if (Number.isNaN(appointmentDate.getTime())) return null;
+
+  return {
+    requestMessageId: requestIdMatch[1].trim(),
+    status: statusMatch[1] as AppointmentResponseStatus,
+    appointmentDate,
+  };
+}
+
+function findAppointmentResponse(messages: ChatMessage[], requestMessageId: string) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const parsed = parseAppointmentResponse(messages[index].message);
+    if (parsed?.requestMessageId === String(requestMessageId)) {
+      return { ...parsed, message: messages[index] };
+    }
+  }
+
+  return null;
+}
+
 function padDatePart(value: number) {
   return String(value).padStart(2, '0');
 }
@@ -555,6 +603,7 @@ const LEGACY_PLACE_MESSAGE_PREFIX = '📍 거래 장소\n';
 const PLACE_ADDRESS_PREFIX = '주소:';
 const PLACE_COORDS_PREFIX = '좌표:';
 const APPOINTMENT_REQUEST_PREFIX = '📅 약속 제안\n';
+const APPOINTMENT_RESPONSE_PREFIX = '📅 약속 응답\n';
 const APPOINTMENT_COMPLETION_PROMPT_PREFIX = '✅ 거래 완료 확인\n';
 const APPOINTMENT_COMPLETION_RESPONSE_PREFIX = '✅ 거래 완료 응답\n';
 const CALL_STATUS_MESSAGE_PREFIX = '📞 통화 상태\n';
@@ -914,6 +963,7 @@ export default function ChatRoomScreen() {
   const [reportTargetName, setReportTargetName] = useState('');
 
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [plusActionSheetOpen, setPlusActionSheetOpen] = useState(false);
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [participantModalOpen, setParticipantModalOpen] = useState(false);
   const [participantActionLoadingId, setParticipantActionLoadingId] = useState<string | null>(null);
@@ -937,6 +987,7 @@ export default function ChatRoomScreen() {
   const [appointmentStep, setAppointmentStep] = useState<'date' | 'time'>('date');
   const [selectedDateText, setSelectedDateText] = useState('');
   const [selectedTimeText, setSelectedTimeText] = useState('');
+  const [appointmentRespondingId, setAppointmentRespondingId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(Date.now());
   const [saleCompleteModalOpen, setSaleCompleteModalOpen] = useState(false);
   const [saleQuantityText, setSaleQuantityText] = useState('1');
@@ -3581,6 +3632,34 @@ export default function ChatRoomScreen() {
     promptEstimateManagementAfterAppointment();
   };
 
+  const respondToAppointment = async (
+    requestMessage: ChatMessage,
+    appointmentDate: Date,
+    status: AppointmentResponseStatus
+  ) => {
+    if (!roomId || !user?.id || requestMessage.sender_id === user.id || appointmentRespondingId) {
+      return;
+    }
+
+    if (findAppointmentResponse(messages, requestMessage.id)) return;
+
+    setAppointmentRespondingId(requestMessage.id);
+    try {
+      await sendMessage(
+        roomId,
+        makeAppointmentResponseMessage(requestMessage.id, appointmentDate, status),
+        { skipProhibitedCheck: true }
+      );
+    } catch (error: any) {
+      showChatAlert(
+        status === 'accepted' ? '약속 수락 실패' : '약속 거절 실패',
+        error?.message || '약속 응답을 보내지 못했습니다.'
+      );
+    } finally {
+      setAppointmentRespondingId(null);
+    }
+  };
+
   // 약속 모달 열기 처리
   const openAppointmentModal = async () => {
     setPlusMenuOpen(false);
@@ -3599,19 +3678,27 @@ export default function ChatRoomScreen() {
 
   // 플러스 메뉴 열기 처리
   const openPlusMenu = () => {
+    Keyboard.dismiss();
+
     if (Platform.OS === 'ios') {
-      ActionSheetIOS.showActionSheetWithOptions(
-        {
-          options: ['취소', '사진·영상', '카메라', '장소', '약속'],
-          cancelButtonIndex: 0,
-        },
-        (buttonIndex) => {
-          if (buttonIndex === 1) handleAlbum();
-          if (buttonIndex === 2) handleCamera();
-          if (buttonIndex === 3) handlePlace();
-          if (buttonIndex === 4) handleSchedule();
-        }
-      );
+      // iOS 입력창은 FullWindowOverlay에 있어 네이티브 액션시트보다 위에
+      // 남을 수 있다. 먼저 입력창을 숨긴 렌더를 마친 뒤 액션시트를 연다.
+      setPlusActionSheetOpen(true);
+      requestAnimationFrame(() => {
+        ActionSheetIOS.showActionSheetWithOptions(
+          {
+            options: ['취소', '사진·영상', '카메라', '장소', '약속'],
+            cancelButtonIndex: 0,
+          },
+          (buttonIndex) => {
+            setPlusActionSheetOpen(false);
+            if (buttonIndex === 1) handleAlbum();
+            if (buttonIndex === 2) handleCamera();
+            if (buttonIndex === 3) handlePlace();
+            if (buttonIndex === 4) handleSchedule();
+          }
+        );
+      });
       return;
     }
 
@@ -4498,6 +4585,15 @@ export default function ChatRoomScreen() {
     const video = parseVideoMessage(item.message);
     const isImageMessage = imageItems.length > 0;
     const placeMessage = parsePlaceMessage(item.message);
+    const appointmentRequestDate = parseAppointmentDate(item.message);
+    const appointmentRequestResponse = appointmentRequestDate
+      ? findAppointmentResponse(messages, item.id)
+      : null;
+    const appointmentResponseMessage = parseAppointmentResponse(item.message);
+    const appointmentRequestExpired = appointmentRequestDate
+      ? appointmentRequestDate.getTime() <= nowMs
+      : false;
+    const appointmentResponseBusy = appointmentRespondingId === item.id;
     const appointmentCompletionDate = !isWorkChatRoom && item.message.startsWith(
       APPOINTMENT_COMPLETION_PROMPT_PREFIX
     )
@@ -4543,7 +4639,83 @@ export default function ChatRoomScreen() {
               isImageMessage && styles.imageBubble,
             ]}
           >
-            {isAppointmentCompletionPrompt && appointmentCompletionDate ? (
+            {appointmentRequestDate ? (
+              <View style={styles.appointmentMessageCard}>
+                <View style={styles.appointmentMessageHeader}>
+                  <Ionicons
+                    name="calendar-outline"
+                    size={18}
+                    color={isMine ? '#dcfce7' : '#166534'}
+                  />
+                  <Text style={[styles.appointmentMessageTitle, isMine && styles.myAppointmentMessageText]}>
+                    방문 약속 제안
+                  </Text>
+                </View>
+                <Text style={[styles.appointmentMessageDate, isMine && styles.myAppointmentMessageText]}>
+                  {appointmentRequestDate.toLocaleString('ko-KR', {
+                    year: 'numeric', month: 'long', day: 'numeric', weekday: 'short',
+                    hour: 'numeric', minute: '2-digit',
+                  })}
+                </Text>
+
+                {appointmentRequestResponse?.status === 'accepted' ? (
+                  <View style={[styles.appointmentStatusBadge, styles.appointmentAcceptedBadge]}>
+                    <Ionicons name="checkmark-circle" size={16} color="#166534" />
+                    <Text style={styles.appointmentAcceptedText}>약속이 확정되었습니다</Text>
+                  </View>
+                ) : appointmentRequestResponse?.status === 'declined' ? (
+                  <View style={[styles.appointmentStatusBadge, styles.appointmentDeclinedBadge]}>
+                    <Ionicons name="close-circle" size={16} color="#991b1b" />
+                    <Text style={styles.appointmentDeclinedText}>약속 제안이 거절되었습니다</Text>
+                  </View>
+                ) : appointmentRequestExpired ? (
+                  <Text style={[styles.appointmentWaitingText, isMine && styles.myAppointmentMessageMuted]}>
+                    응답 없이 지난 약속입니다
+                  </Text>
+                ) : isMine ? (
+                  <Text style={[styles.appointmentWaitingText, styles.myAppointmentMessageMuted]}>
+                    상대방의 응답을 기다리고 있어요
+                  </Text>
+                ) : (
+                  <View style={styles.appointmentResponseActions}>
+                    <TouchableOpacity
+                      style={styles.appointmentAcceptButton}
+                      onPress={() => void respondToAppointment(item, appointmentRequestDate, 'accepted')}
+                      disabled={appointmentResponseBusy}
+                    >
+                      {appointmentResponseBusy
+                        ? <ActivityIndicator size="small" color="#fff" />
+                        : <Text style={styles.appointmentAcceptButtonText}>수락하기</Text>}
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.appointmentDeclineButton}
+                      onPress={() => void respondToAppointment(item, appointmentRequestDate, 'declined')}
+                      disabled={appointmentResponseBusy}
+                    >
+                      <Text style={styles.appointmentDeclineButtonText}>거절하기</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+              </View>
+            ) : appointmentResponseMessage ? (
+              <View style={styles.appointmentResponseMessage}>
+                <Ionicons
+                  name={appointmentResponseMessage.status === 'accepted' ? 'checkmark-circle' : 'close-circle'}
+                  size={18}
+                  color={isMine ? '#dcfce7' : appointmentResponseMessage.status === 'accepted' ? '#166534' : '#991b1b'}
+                />
+                <View style={styles.appointmentResponseMessageTextBox}>
+                  <Text style={[styles.appointmentMessageTitle, isMine && styles.myAppointmentMessageText]}>
+                    {appointmentResponseMessage.status === 'accepted' ? '약속을 수락했습니다' : '약속을 거절했습니다'}
+                  </Text>
+                  <Text style={[styles.appointmentResponseDate, isMine && styles.myAppointmentMessageMuted]}>
+                    {appointmentResponseMessage.appointmentDate.toLocaleString('ko-KR', {
+                      month: 'long', day: 'numeric', weekday: 'short', hour: 'numeric', minute: '2-digit',
+                    })}
+                  </Text>
+                </View>
+              </View>
+            ) : isAppointmentCompletionPrompt && appointmentCompletionDate ? (
               <View>
                 <Text style={[styles.messageText, isMine && styles.myMessageText]}>
                   {item.message}
@@ -4662,6 +4834,7 @@ export default function ChatRoomScreen() {
     imageViewerOpen ||
     participantModalOpen ||
     plusMenuOpen ||
+    plusActionSheetOpen ||
     reportModalOpen ||
     saleCompleteModalOpen ||
     Boolean(visibleCall);
@@ -6887,6 +7060,138 @@ const styles = StyleSheet.create({
 
   myPlaceMessageHint: {
     color: '#dcfce7',
+  },
+
+  appointmentMessageCard: {
+    minWidth: 220,
+    maxWidth: 270,
+  },
+
+  appointmentMessageHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+
+  appointmentMessageTitle: {
+    color: '#111827',
+    fontSize: 14,
+    fontWeight: '900',
+  },
+
+  appointmentMessageDate: {
+    marginTop: 8,
+    color: '#111827',
+    fontSize: 15,
+    lineHeight: 22,
+    fontWeight: '800',
+  },
+
+  myAppointmentMessageText: {
+    color: '#fff',
+  },
+
+  myAppointmentMessageMuted: {
+    color: '#dcfce7',
+  },
+
+  appointmentWaitingText: {
+    marginTop: 10,
+    color: '#6b7280',
+    fontSize: 12,
+    lineHeight: 18,
+    fontWeight: '800',
+  },
+
+  appointmentResponseActions: {
+    marginTop: 12,
+    flexDirection: 'row',
+    gap: 8,
+  },
+
+  appointmentAcceptButton: {
+    flex: 1,
+    minHeight: 40,
+    borderRadius: 10,
+    backgroundColor: '#166534',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+  },
+
+  appointmentAcceptButtonText: {
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '900',
+  },
+
+  appointmentDeclineButton: {
+    flex: 1,
+    minHeight: 40,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+    backgroundColor: '#fff',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+  },
+
+  appointmentDeclineButtonText: {
+    color: '#991b1b',
+    fontSize: 13,
+    fontWeight: '900',
+  },
+
+  appointmentStatusBadge: {
+    marginTop: 10,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+
+  appointmentAcceptedBadge: {
+    backgroundColor: '#dcfce7',
+  },
+
+  appointmentDeclinedBadge: {
+    backgroundColor: '#fee2e2',
+  },
+
+  appointmentAcceptedText: {
+    color: '#166534',
+    fontSize: 12,
+    fontWeight: '900',
+  },
+
+  appointmentDeclinedText: {
+    color: '#991b1b',
+    fontSize: 12,
+    fontWeight: '900',
+  },
+
+  appointmentResponseMessage: {
+    minWidth: 210,
+    maxWidth: 260,
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+
+  appointmentResponseMessageTextBox: {
+    flex: 1,
+    minWidth: 0,
+  },
+
+  appointmentResponseDate: {
+    marginTop: 3,
+    color: '#6b7280',
+    fontSize: 12,
+    lineHeight: 18,
+    fontWeight: '700',
   },
 
   completionActions: {
