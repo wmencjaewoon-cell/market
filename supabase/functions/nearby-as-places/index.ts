@@ -12,373 +12,620 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 });
 
 type SearchKind = 'supplies' | 'service';
-type SearchPlan = { kind: SearchKind; query: string };
-
-function searchPlan(result: Record<string, unknown>): SearchPlan[] {
-  const action =
-    typeof result.recommended_action === 'string'
-      ? result.recommended_action
-      : '';
-
-  const allowSupplies =
-    action === 'self_repair';
-
-  const allowService =
-    action === 'complex' ||
-    action === 'expert_required';
-
-  // 추가 확인 단계나 긴급 상황에서는
-  // 일반 철물점/수리업체 검색을 하지 않습니다.
-  if (!allowSupplies && !allowService) {
-    return [];
-  }
-
-  const toolsAndParts = [
-    ...(Array.isArray(result.tools) ? result.tools : []),
-    ...(Array.isArray(result.parts) ? result.parts : []),
-  ]
-    .filter(value => typeof value === 'string')
-    .join(' ')
-    .toLowerCase();  const text = [result.issue_area, result.problem_summary, result.recommended_action, toolsAndParts]
-    .filter(value => typeof value === 'string').join(' ').toLowerCase();
-  const plan: SearchPlan[] = [];
-  const add = (
-  kind: SearchKind,
-  ...queries: string[]
-) => {
-  if (kind === 'supplies' && !allowSupplies) {
-    return;
-  }
-
-  if (kind === 'service' && !allowService) {
-    return;
-  }
-
-  for (const query of queries) {
-    if (
-      !plan.some(
-        item =>
-          item.kind === kind &&
-          item.query === query,
-      )
-    ) {
-      plan.push({ kind, query });
-    }
-  }
+type SearchPlan = {
+  kind: SearchKind;
+  query: string;
+  items: string[];
 };
 
-  if (
-  /수전|수도|수도꼭지|누수|물샘|물이\s*새|물이\s*떨어|배관|변기|화장실|욕실|급수\s*호스|급수\s*밸브/.test(
-    text,
-  )
-) {
-  add(
-    'supplies',
-    '철물점',
-    '배관자재',
+type NearbyPlace = {
+  name: string;
+  distance_m: number;
+  category: string;
+  address: string;
+  phone: string | null;
+  latitude: number;
+  longitude: number;
+  features: string[];
+  kind: SearchKind;
+  // 판매점/수리 업체 후보를 찾은 검색 근거. 실제 재고나 수리 가능 여부는 아님.
+  matched_items: string[];
+  matched_queries: string[];
+  id?: unknown;
+  intro?: string | null;
+  verified?: boolean;
+  accepts_inquiries?: boolean;
+  place_url?: string | null;
+};
+
+type Candidate = {
+  origin: 'internal' | 'external';
+  key: string;
+  // Private ranking; not a claim about actual stock or repair ability.
+  relevance: number;
+  place: NearbyPlace;
+};
+
+const MAX_RESULTS_PER_KIND = 5;
+const MAX_PURCHASE_ITEMS = 6;
+const MAX_TERMS_PER_ITEM = 4;
+const MAX_SERVICE_TERMS = 4;
+const SEARCH_CONCURRENCY = 8;
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function asString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function itemKey(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function compact(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/[^가-힣a-z0-9]/g, '');
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values.filter(Boolean))];
+}
+
+// AI 검색어는 주소/URL/설명문이 아닌 짧은 업종명이어야 합니다.
+// Python 및 _shared/asAnalysis.ts의 검색어 형식 제한과 동일합니다.
+function searchTerms(value: unknown, limit = MAX_TERMS_PER_ITEM): string[] {
+  if (!Array.isArray(value)) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
+
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const term = item.trim();
+    if (
+      !/^[가-힣A-Za-z0-9][가-힣A-Za-z0-9 ·&()\-]{0,39}$/.test(term)
+      || !/[가-힣A-Za-z]/.test(term)
+    ) continue;
+
+    const cleaned = term.replace(/ +/g, ' ');
+    const key = compact(cleaned);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(cleaned);
+    if (result.length >= limit) break;
+  }
+  return result;
+}
+
+function stringItems(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+      .map(item => item.trim())
+      .filter(Boolean)
+    : [];
+}
+
+// AI를 호출하기 전에 위험 정책으로 종료되거나 AI의 검색어가
+// 안전 정책으로 제거된 경우에만 사용할 전문 업체 검색 보완 규칙.
+// 물품과 판매점을 연결하는 규칙이 아닙니다.
+function hazardServiceTerms(hazards: string[]): string[] {
+  const byHazard: Record<string, string[]> = {
+    electrical: ['전기공사', '전기수리'],
+    electrical_leak: ['전기공사', '전기안전점검'],
+    gas: ['가스설비', '가스안전점검'],
+    hidden_pipe: ['누수탐지', '배관수리'],
+    structural: ['건축구조안전진단', '건축구조기술사'],
+    major_leak: ['누수탐지', '배관수리'],
+    heating: ['보일러수리', '보일러서비스'],
+  };
+
+  return searchTerms(
+    hazards.flatMap(hazard => Object.prototype.hasOwnProperty.call(byHazard, hazard)
+      ? byHazard[hazard]
+      : []),
+    MAX_SERVICE_TERMS,
   );
+}
 
-  add(
-    'service',
-    '변기수리',
-    '배관수리',
-    '수도설비',
-    '누수수리',
-  );
-} else if (/문|경첩|손잡이|도어|열쇠/.test(text)) {
-    add('supplies', '철물점');
-    add('service', '문수리', '열쇠', '집수리');
-  } else if (/전등|조명|스위치|콘센트|전기/.test(text)) {
-    add('supplies', '전기자재', '조명가게', '철물점');
-    add('service', '전기수리', '전기공사업체', '집수리');
-  } else if (/배수|하수구|싱크대|막힘/.test(text)) {
-    add('supplies', '철물점', '생활용품점');
-    add('service', '하수구 막힘', '배관수리', '수도설비');
-  } else {
-    add('supplies', '철물점');
-    add('service', '집수리', '인테리어 보수');
-  }
-  add('service', '집수리');
+function searchPlan(
+  result: Record<string, unknown>,
+  input: Record<string, unknown> | null = null,
+): SearchPlan[] {
+  const action = asString(result.recommended_action);
+  const searchable =
+    action === 'self_repair'
+    || action === 'complex'
+    || action === 'expert_required';
 
-  // AI가 제안한 실제 준비물에 맞는 생활 판매점만 추가해 전문 부품 구매처로 오인되는 것을 줄인다.
-  if (/건전지|배터리|테이프|장갑|케이블타이|드라이버|렌치|스패너|플라이어|니퍼|줄자|접착제|후크|나사|못|걸레|브러시|청소솔/.test(toolsAndParts)) {
-    add('supplies', '다이소', '생활용품점');
-  }
-  if (/세제|락스|베이킹소다|식초|걸레|수건|휴지|키친타월|비닐|쓰레기봉투|흡수|청소/.test(toolsAndParts)) {
-    add('supplies', '슈퍼마켓', '대형마트');
-  }
-  if (/건전지|배터리|장갑|휴지|키친타월|수건|비닐|테이프|생수|손전등/.test(toolsAndParts)) {
-    add('supplies', '편의점');
+  // 질문 단계와 긴급 상황에서는 매장 또는 일반 수리 업체를 검색하지 않습니다.
+  if (!searchable) return [];
+
+  const plan = new Map<string, SearchPlan>();
+
+  function add(kind: SearchKind, query: string, item?: string) {
+    const key = `${kind}:${compact(query)}`;
+    const existing = plan.get(key);
+    if (existing) {
+      if (item && !existing.items.includes(item)) existing.items.push(item);
+      return;
+    }
+    plan.set(key, { kind, query, items: item ? [item] : [] });
   }
 
-  return plan;
+  const hazards = stringItems(result.hazards);
+  const explicitInputHazards = stringItems(input?.hazards);
+  const allHazards = uniqueStrings([...hazards, ...explicitInputHazards]);
+  const allowSupplies =
+    result.safety_uncertain === false
+    && Array.isArray(result.hazards)
+    && result.hazards.length === 0
+    && allHazards.length === 0
+    && input?.safety_answer !== 'unsure'
+    && input?.safety_answer !== 'hazard'
+    && (action === 'self_repair'
+      ? result.risk_level === 'low'
+      : result.risk_level === 'low' || result.risk_level === 'medium');
+
+  // 반드시 최종 안전 정책을 통과한 실제 물품 목록과 대조합니다.
+  // 전문가 작업용 공구는 구매 검색 대상이 아닙니다.
+  if (allowSupplies) {
+    const actualItems = action === 'self_repair'
+      ? [...stringItems(result.tools), ...stringItems(result.parts)]
+      : stringItems(result.likely_parts);
+    const allowedItems = new Map(
+      actualItems.map(item => [itemKey(item), item]),
+    );
+    const seenItems = new Set<string>();
+
+    const entries = Array.isArray(result.purchase_search)
+      ? result.purchase_search
+      : [];
+
+    for (const entry of entries) {
+      const data = asObject(entry);
+      if (!data) continue;
+      const key = itemKey(asString(data.item));
+      const actualItem = allowedItems.get(key);
+      if (!actualItem || seenItems.has(key)) continue;
+
+      const terms = searchTerms(data.store_types);
+      if (!terms.length) continue;
+      seenItems.add(key);
+      for (const term of terms) add('supplies', term, actualItem);
+      if (seenItems.size >= MAX_PURCHASE_ITEMS) break;
+    }
+  }
+
+  // 일반적인 완료 결과는 AI가 직접 고른 업체 종류를 사용합니다.
+  // 실제 위험 분류가 있으면 해당 위험 분야의 전문 업체로 한정합니다.
+  const hazardTerms = hazardServiceTerms(allHazards);
+  let serviceTerms = allHazards.length > 0
+    ? hazardTerms
+    : searchTerms(result.service_search, MAX_SERVICE_TERMS);
+
+  // 이전 분석 데이터 또는 안전 정책에서 검색어가 없어진 경우.
+  // 부품 판매점을 임의로 추정하지 않고, 확인된 문제 분야의 수리 검색만 보완합니다.
+  if (!serviceTerms.length && allHazards.length === 0) {
+    const area = asString(result.issue_area);
+    const genericArea = /^(확인필요|위험징후확인필요|미분류|일반|기타|알수없음|잘모르겠어요|문제)$/;
+    if (area && !genericArea.test(compact(area))) {
+      serviceTerms = searchTerms([`${area} 수리`], MAX_SERVICE_TERMS);
+    }
+  }
+
+  for (const term of serviceTerms) add('service', term);
+  return [...plan.values()];
+}
+
+// 검색어를 새로 결정하는 규칙이 아니라, AI 검색어와 실제 업체의
+// 이름/업종 표기가 일치하는지 확인하기 위한 보조 정규화입니다.
+function queryKeys(query: string): string[] {
+  const full = compact(query);
+  const keys = [full];
+  let current = full;
+
+  const suffix = /(?:전문업체|전문점|판매점|서비스센터|공사업체|시공업체|수리업체|업체|가게|매장|공사|시공|설치|수리|수선|보수|정비|판매|점검|탐지|서비스|점)$/;
+  while (current) {
+    const next = current.replace(suffix, '');
+    if (next === current || next.length < 2) break;
+    keys.push(next);
+    current = next;
+  }
+
+  return uniqueStrings(keys.filter(key => key.length >= 2));
+}
+
+// Store-category validation, not a product-to-store lookup table.
+// Parent categories and incidental words in business names are not enough.
+function matchScore(
+  entry: SearchPlan,
+  name: string,
+  category: string,
+  intro = '',
+): number {
+  const nameKey = compact(name);
+  const leaf = compact(category.split('>').at(-1) ?? '');
+  const path = compact(category);
+  const description = compact(intro);
+  const keys = queryKeys(entry.query);
+  const query = keys[0] ?? '';
+  if (!query || !leaf) return 0;
+
+  const serviceRole = /수리|수선|설치|시공|공사|보수|정비|설비|출장|서비스센터|as센터|리모델링|집수리|열쇠|안전진단|기술사|점검|탐지/;
+  const retailRole = /도매|소매|판매|자재|철물|공구|생활용품|편의점|마트|슈퍼|다이소|용품점|전문점|매장|상점|상회|백화점/;
+  const leafService = serviceRole.test(leaf);
+  const leafRetail = retailRole.test(leaf);
+  const leafMatch = keys.some(key => leaf.includes(key));
+  const nameMatch = keys.some(key => nameKey.includes(key));
+
+  // These are aliases for GENERAL retail categories, never rules mapping
+  // a particular tool/part to a retailer. Only the actual leaf counts.
+  const generalRetailCategories: Array<[RegExp, RegExp]> = [
+    [/^(생활용품점?|종합생활용품점?|생활잡화점?)$/, /^(생활용품점?|종합생활용품점?|생활잡화점?|다이소)$/],
+    [/^(마트|대형마트|중소형마트|할인마트|슈퍼|슈퍼마켓|슈퍼마켓점)$/, /^(마트|대형마트|중소형마트|할인마트|슈퍼|슈퍼마켓|할인점|농협하나로마트)$/],
+    [/^편의점$/, /^편의점$/],
+    [/^(전문)?(자재점|자재판매점|자재판매|자재)$/, /^(자재점|자재판매|자재판매점|건축자재|건축자재판매)$/],
+  ];
+  const generalRetail = generalRetailCategories.find(([term]) => term.test(query));
+  const generalRetailLeaf = generalRetailCategories.some(([, actual]) => actual.test(leaf));
+
+  if (entry.kind === 'supplies') {
+    if (leafService && !leafRetail) return 0;
+    // E.g. a shoe shop called "...mart" is not a general mart.
+    // A bedding shop under a household-goods parent is not a general shop.
+    if (generalRetail) return generalRetail[1].test(leaf) ? 1 : 0;
+    // An explicitly requested chain/name can qualify only with a genuine
+    // general retail category. No automatic convenience-store addition.
+    if (generalRetailLeaf && nameKey.startsWith(query)) return 2;
+    // Specialty queries must match the actual business category, not merely
+    // an ancestor or an unrelated word embedded in the business name.
+    if (leafMatch && (leafRetail || retailRole.test(path))) return 3;
+    // Some verified stores use a generic retail leaf: a specific term in
+    // the name can corroborate that leaf, but not an unrelated specialty.
+    if (generalRetailLeaf && nameMatch) return 2;
+    return 0;
+  }
+
+  // Broad industry terms alone do not prove a small repair is available.
+  // Prefer explicit repair/installation categories and relevant businesses.
+  if (/^(인테리어|건설|건축|시공|시공업체|공사|공사업체|수리|수리업체|서비스|전문업체|업체)$/.test(query)) return 0;
+  const serviceQuery = serviceRole.test(query);
+  const explicitServiceInIntro = serviceQuery && description.includes(query);
+  const explicitServiceInName = serviceQuery && nameKey.includes(query);
+  if (leafRetail && !leafService && !explicitServiceInName && !explicitServiceInIntro) return 0;
+  if (!((leafService && (leafMatch || nameMatch))
+    || explicitServiceInName
+    || explicitServiceInIntro)) return 0;
+  if (/^(집수리|종합집수리|주택수리|생활수리)$/.test(query)) return 1;
+  return leafService && leafMatch ? 3 : 2;
+}
+
+function matchesSearch(
+  entry: SearchPlan,
+  name: string,
+  category: string,
+  intro = '',
+): boolean {
+  return matchScore(entry, name, category, intro) > 0;
 }
 
 function distanceMeters(lat1: number, lng1: number, lat2: number, lng2: number) {
   const rad = Math.PI / 180;
   const dLat = (lat2 - lat1) * rad;
   const dLng = (lng2 - lng1) * rad;
-  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLng / 2) ** 2;
-  return Math.round(6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLng / 2) ** 2;
+  const bounded = Math.max(0, Math.min(1, a));
+  return Math.round(6371000 * 2 * Math.atan2(Math.sqrt(bounded), Math.sqrt(1 - bounded)));
+}
+
+function coordinate(value: unknown, bound: number): number | null {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  const number = Number(value);
+  return Number.isFinite(number) && Math.abs(number) <= bound ? number : null;
+}
+
+function distanceLabel(distance: number): string {
+  return `우리집에서 ${distance < 1000 ? `${distance}m` : `${(distance / 1000).toFixed(1)}km`}`;
+}
+
+function matchFeatures(kind: SearchKind, action: string): string[] {
+  return kind === 'supplies'
+    ? [
+        '판매 품목·재고 확인 필요',
+        ...(action !== 'self_repair' ? ['전문가 점검·호환 규격 확인 후 구매'] : []),
+      ]
+    : ['해당 수리 가능 여부 문의 필요'];
+}
+
+function matchedItems(matches: SearchPlan[]): string[] {
+  return uniqueStrings(matches.flatMap(match => match.items));
+}
+
+function matchedQueries(matches: SearchPlan[]): string[] {
+  return uniqueStrings(matches.map(match => match.query));
+}
+
+function samePlace(a: Candidate, b: Candidate): boolean {
+  if (a.place.kind !== b.place.kind) return false;
+  if (a.key === b.key) return true;
+
+  const aName = compact(a.place.name);
+  const bName = compact(b.place.name);
+  if (!aName || aName !== bName) return false;
+
+  const aAddress = compact(a.place.address);
+  const bAddress = compact(b.place.address);
+  if (aAddress && aAddress === bAddress) return true;
+
+  // 도로명 주소와 지번/상세 주소의 표기가 다른 경우도 처리합니다.
+  return distanceMeters(
+    a.place.latitude, a.place.longitude,
+    b.place.latitude, b.place.longitude,
+  ) <= 60;
+}
+
+function selectPlaces(candidates: Candidate[]) {
+  const unique: Candidate[] = [];
+
+  // 중복인 경우 인증 업체의 정보와 문의 기능을 우선 보존합니다.
+  for (const candidate of candidates) {
+    const index = unique.findIndex(other => samePlace(other, candidate));
+    if (index < 0) {
+      unique.push(candidate);
+      continue;
+    }
+    const previous = unique[index];
+    const preferred =
+      previous.origin === 'internal' || candidate.origin !== 'internal'
+        ? previous
+        : candidate;
+    unique[index] = {
+      ...preferred,
+      relevance: Math.max(previous.relevance, candidate.relevance),
+      place: {
+        ...preferred.place,
+        matched_items: uniqueStrings([
+          ...previous.place.matched_items,
+          ...candidate.place.matched_items,
+        ]),
+        matched_queries: uniqueStrings([
+          ...previous.place.matched_queries,
+          ...candidate.place.matched_queries,
+        ]),
+      },
+    };
+  }
+
+  // 내부/외부 통합: 구체적인 업종 적합성 우선, 같은 수준이면 거리순으로 선택합니다.
+  const selected = (['supplies', 'service'] as SearchKind[]).flatMap(kind =>
+    unique
+      .filter(candidate => candidate.place.kind === kind)
+      .sort((a, b) => b.relevance - a.relevance || a.place.distance_m - b.place.distance_m)
+      .slice(0, MAX_RESULTS_PER_KIND),
+  );
+
+  // 기존 앱과 웹의 응답 계약은 유지합니다.
+  return {
+    internal: selected.filter(item => item.origin === 'internal').map(item => item.place),
+    external: selected.filter(item => item.origin === 'external').map(item => item.place),
+  };
 }
 
 Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   if (req.method !== 'POST') return json({ error: 'POST 요청만 지원합니다.' }, 405);
+
   const url = Deno.env.get('SUPABASE_URL');
   const anonKey = Deno.env.get('SUPABASE_ANON_KEY');
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
   if (!url || !anonKey || !serviceKey) return json({ error: '서버 설정이 필요합니다.' }, 503);
+
   const auth = req.headers.get('Authorization');
   if (!auth?.startsWith('Bearer ')) return json({ error: '로그인이 필요합니다.' }, 401);
   const viewer = createClient(url, anonKey, { global: { headers: { Authorization: auth } } });
   const { data: { user }, error: authError } = await viewer.auth.getUser();
   if (authError || !user) return json({ error: '로그인 상태를 확인해 주세요.' }, 401);
 
-  let body: Record<string, unknown>;
-  try { body = await req.json(); } catch { return json({ error: '잘못된 요청입니다.' }, 400); }
-  const analysisId = typeof body.analysis_id === 'string' ? body.analysis_id : '';
-  const homeId = typeof body.home_id === 'string' ? body.home_id : '';
-  if (!uuid.test(analysisId) || !uuid.test(homeId)) return json({ error: '분석 또는 집 번호가 올바르지 않습니다.' }, 400);
+  let body: Record<string, unknown> | null;
+  try { body = asObject(await req.json()); }
+  catch { return json({ error: '잘못된 요청입니다.' }, 400); }
+  if (!body) return json({ error: '잘못된 요청입니다.' }, 400);
+
+  const analysisId = asString(body.analysis_id);
+  const homeId = asString(body.home_id);
+  if (!uuid.test(analysisId) || !uuid.test(homeId)) {
+    return json({ error: '분석 또는 집 번호가 올바르지 않습니다.' }, 400);
+  }
 
   const db = createClient(url, serviceKey, { auth: { persistSession: false } });
   const [{ data: analysis, error: analysisError }, { data: home, error: homeError }] = await Promise.all([
-    db.from('as_ai_analyses').select('id,status,result,input_payload').eq('id', analysisId).eq('user_id', user.id).maybeSingle(),
-    db.from('user_homes').select('id,latitude,longitude').eq('id', homeId).eq('user_id', user.id).maybeSingle(),
+    db.from('as_ai_analyses').select('id,status,result,input_payload')
+      .eq('id', analysisId).eq('user_id', user.id).maybeSingle(),
+    db.from('user_homes').select('id,latitude,longitude')
+      .eq('id', homeId).eq('user_id', user.id).maybeSingle(),
   ]);
-  if (analysisError || !analysis || analysis.status !== 'completed' || !analysis.result) return json({ error: '완료된 본인 분석을 찾을 수 없습니다.' }, 404);
-  if (homeError || !home || analysis.input_payload?.home_id !== homeId) return json({ error: '분석에 사용한 집을 확인할 수 없습니다.' }, 403);
-  const homeLat = Number(home.latitude); const homeLng = Number(home.longitude);
-  if (!Number.isFinite(homeLat) || !Number.isFinite(homeLng)) return json({ error: '집 위치가 없어 주변 업체를 검색할 수 없습니다.', code: 'HOME_LOCATION_MISSING' }, 422);
 
-  const plan = searchPlan(
-  analysis.result as Record<string, unknown>,
-);
+  if (analysisError || !analysis || analysis.status !== 'completed' || !analysis.result) {
+    return json({ error: '완료된 본인 분석을 찾을 수 없습니다.' }, 404);
+  }
+  if (homeError || !home || analysis.input_payload?.home_id !== homeId) {
+    return json({ error: '분석에 사용한 집을 확인할 수 없습니다.' }, 403);
+  }
 
-if (!plan.length) {
-  return json({
-    internal: [],
-    external: [],
-  });
-}
+  const homeLat = coordinate(home.latitude, 90);
+  const homeLng = coordinate(home.longitude, 180);
+  if (homeLat === null || homeLng === null) {
+    return json({ error: '집 위치가 없어 주변 업체를 검색할 수 없습니다.', code: 'HOME_LOCATION_MISSING' }, 422);
+  }
 
-const allowedKinds = new Set<SearchKind>(
-  plan.map(item => item.kind),
-);
+  const result = asObject(analysis.result);
+  if (!result) return json({ error: '완료된 분석 결과를 확인할 수 없습니다.' }, 404);
+  const plan = searchPlan(result, asObject(analysis.input_payload));
+  const action = asString(result.recommended_action);
+
+  if (!plan.length) return json({ internal: [], external: [] });
+
   const { data: stores, error: storesError } = await db.from('profiles').select(
     'id,display_name,store_category,store_intro,store_address,store_detail_address,phone,is_phone_public,business_verified,store_accepts_inquiries,store_latitude,store_longitude',
-  ).eq('user_type', 'store').eq('business_verified', true).neq('store_accepts_inquiries', false)
+  ).eq('user_type', 'store').eq('business_verified', true)
     .not('store_latitude', 'is', null).not('store_longitude', 'is', null).limit(300);
+
   if (storesError) return json({ error: '앱 내 업체를 검색하지 못했습니다.' }, 500);
 
-  const allInternal = (stores ?? []).flatMap(
-  (store: Record<string, unknown>) => {
-    const lat = Number(store.store_latitude);
-    const lng = Number(store.store_longitude);
+  const candidates: Candidate[] = [];
+  for (const rawStore of stores ?? []) {
+    const store = asObject(rawStore);
+    if (!store) continue;
+    const lat = coordinate(store.store_latitude, 90);
+    const lng = coordinate(store.store_longitude, 180);
+    if (lat === null || lng === null) continue;
 
-    if (
-      !Number.isFinite(lat) ||
-      !Number.isFinite(lng)
-    ) {
-      return [];
-    }
+    const distance = distanceMeters(homeLat, homeLng, lat, lng);
+    if (distance > 30000) continue;
 
-    const distance = distanceMeters(
-      homeLat,
-      homeLng,
-      lat,
-      lng,
-    );
+    const name = asString(store.display_name) || '업체';
+    const category = asString(store.store_category);
+    const intro = asString(store.store_intro);
+    const acceptsInquiries = store.store_accepts_inquiries === true;
 
-    if (distance > 30000) {
-      return [];
-    }
+    for (const kind of ['supplies', 'service'] as SearchKind[]) {
+      // A/S 문의를 받지 않는 판매점도 구매처로 검색할 수 있습니다.
+      // 수리 업체에는 A/S 문의를 받을 수 있는 인증 업체만 표시합니다.
+      if (kind === 'service' && !acceptsInquiries) continue;
 
-    const category =
-      typeof store.store_category === 'string'
-        ? store.store_category
-        : '';
-
-    // 검색 관련성 확인에는 소개글도 사용할 수 있습니다.
-    const actualText = [
-      store.display_name,
-      category,
-      store.store_intro,
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
-
-    // supplies / service 분류에는 소개글을 사용하지 않습니다.
-    // 소개글에 "자재"라는 단어가 있다는 이유로
-    // 인테리어 업체가 철물점으로 분류되는 것을 방지합니다.
-    const classificationText = [
-      store.display_name,
-      category,
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
-
-    const isService =
-      /인테리어|리모델링|집수리|주택수리|부분수리|시공|건설|건축|설비|배관|누수|전기공사/.test(
-        classificationText,
+      const matches = plan.filter(entry =>
+        entry.kind === kind && matchesSearch(entry, name, category, intro),
       );
+      if (!matches.length) continue;
 
-    const isSupplies =
-      /철물|공구|자재상|건축자재|배관자재|전기자재|생활용품|조명가게|조명매장|조명판매/.test(
-        classificationText,
-      );
+      const features = ['앱 인증 업체'];
+      if (acceptsInquiries) features.push('A/S 문의 가능');
+      if (category) features.push(`${category} 전문`);
+      features.push(distanceLabel(distance), ...matchFeatures(kind, action));
 
-    const kind: SearchKind =
-      isService
-        ? 'service'
-        : isSupplies
-          ? 'supplies'
-          : 'service';
-
-    // 현재 AI 판정에서 필요하지 않은 종류는 제외합니다.
-    //
-    // self_repair:
-    // supplies만 허용
-    //
-    // complex / expert_required:
-    // service만 허용
-    if (!allowedKinds.has(kind)) {
-      return [];
+      candidates.push({
+        origin: 'internal',
+        key: `${kind}:internal:${String(store.id)}`,
+        relevance: Math.max(...matches.map(entry => matchScore(entry, name, category, intro))),
+        place: {
+          id: store.id,
+          name,
+          distance_m: distance,
+          category: category || '업종 미등록',
+          address: [asString(store.store_address), asString(store.store_detail_address)].filter(Boolean).join(' '),
+          phone: store.is_phone_public === true ? asString(store.phone) || null : null,
+          intro: intro || null,
+          verified: true,
+          accepts_inquiries: acceptsInquiries,
+          latitude: lat,
+          longitude: lng,
+          features,
+          kind,
+          matched_items: matchedItems(matches),
+          matched_queries: matchedQueries(matches),
+        },
+      });
     }
-
-    const relevant =
-      plan.some(item => {
-        if (item.kind !== kind) {
-          return false;
-        }
-
-        const keyword = item.query
-          .replace(/(가게|업체)$/g, '')
-          .trim();
-
-        return (
-          keyword.length >= 2 &&
-          actualText.includes(keyword)
-        );
-      })
-      || (
-        kind === 'service' &&
-        /인테리어|리모델링|집수리|주택수리|부분수리|시공|건축|설비|배관|누수|전기공사/.test(
-          classificationText,
-        )
-      )
-      || (
-        kind === 'supplies' &&
-        /철물|공구|자재상|건축자재|배관자재|전기자재|생활용품|조명가게|조명매장|조명판매/.test(
-          classificationText,
-        )
-      );
-
-    if (!relevant) {
-      return [];
-    }
-
-    const features = ['앱 인증 업체'];
-
-    if (store.store_accepts_inquiries === true) {
-      features.push('A/S 문의 가능');
-    }
-
-    if (category) {
-      features.push(`${category} 전문`);
-    }
-
-    features.push(
-      `우리집에서 ${
-        distance < 1000
-          ? `${distance}m`
-          : `${(distance / 1000).toFixed(1)}km`
-      }`,
-    );
-
-    return [{
-      id: store.id,
-      name: store.display_name || '업체',
-      distance_m: distance,
-      category: category || '업종 미등록',
-      address: [
-        store.store_address,
-        store.store_detail_address,
-      ]
-        .filter(Boolean)
-        .join(' '),
-      phone:
-        store.is_phone_public === true
-          ? store.phone || null
-          : null,
-      intro: store.store_intro || null,
-      verified: true,
-      accepts_inquiries:
-        store.store_accepts_inquiries === true,
-      latitude: lat,
-      longitude: lng,
-      features,
-      kind,
-    }];
-  },
-).sort(
-  (a, b) =>
-    a.distance_m - b.distance_m,
-);
-  const internal = (
-  ['supplies', 'service'] as SearchKind[]
-)
-  .filter(kind => allowedKinds.has(kind))
-  .flatMap(kind =>
-    allInternal
-      .filter(place => place.kind === kind)
-      .slice(0, 10),
-  );
+  }
 
   const restKey = Deno.env.get('KAKAO_REST_API_KEY');
-  if (!restKey) return json({ internal, external: [], warning: '외부 지역검색 설정이 없어 앱 인증 업체만 표시합니다.' });
-  const searches = await Promise.all(plan.map(async item => {
-    try {
-      const endpoint = `https://dapi.kakao.com/v2/local/search/keyword.json?query=${encodeURIComponent(item.query)}&x=${homeLng}&y=${homeLat}&radius=20000&sort=distance&size=10`;
-      const response = await fetch(endpoint, { headers: { Authorization: `KakaoAK ${restKey}` } });
-      if (!response.ok) return { ok: false, items: [] };
-      const data = await response.json();
-      return {
-        ok: true,
-        items: (data.documents ?? []).map((place: Record<string, unknown>) => ({ place, kind: item.kind })),
-      };
-    } catch {
-      return { ok: false, items: [] };
+  if (!restKey) {
+    return json({
+      ...selectPlaces(candidates),
+      warning: '외부 지역검색 설정이 없어 앱 인증 업체만 표시합니다.',
+    });
+  }
+
+  let partialFailure = false;
+  // 동일 검색어는 searchPlan에서 합쳐졌습니다.
+  // 최대 6개 물품 × 4개 유형 + 4개 수리 검색어, 동시 호출 8개 제한.
+  for (let offset = 0; offset < plan.length; offset += SEARCH_CONCURRENCY) {
+    const batch = plan.slice(offset, offset + SEARCH_CONCURRENCY);
+
+    const searches = await Promise.all(batch.map(async entry => {
+      try {
+        const params = new URLSearchParams({
+          query: entry.query,
+          x: String(homeLng),
+          y: String(homeLat),
+          radius: '20000',
+          sort: 'distance',
+          size: '15',
+        });
+        const endpoint = `https://dapi.kakao.com/v2/local/search/keyword.json?${params}`;
+        const response = await fetch(endpoint, {
+          headers: { Authorization: `KakaoAK ${restKey}` },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!response.ok) return { ok: false, entry, documents: [] as unknown[] };
+        const data = asObject(await response.json());
+        if (!data || !Array.isArray(data.documents)) {
+          return { ok: false, entry, documents: [] as unknown[] };
+        }
+        return { ok: true, entry, documents: data.documents as unknown[] };
+      } catch {
+        return { ok: false, entry, documents: [] as unknown[] };
+      }
+    }));
+
+    for (const search of searches) {
+      if (!search.ok) partialFailure = true;
+      for (const rawPlace of search.documents) {
+        const place = asObject(rawPlace);
+        if (!place) continue;
+
+        const name = asString(place.place_name);
+        const category = asString(place.category_name);
+        const lat = coordinate(place.y, 90);
+        const lng = coordinate(place.x, 180);
+        if (!name || lat === null || lng === null) continue;
+
+        // Use the actual leaf category before considering distance.
+        const relevance = matchScore(search.entry, name, category);
+        if (!relevance) continue;
+
+        const distance = distanceMeters(homeLat, homeLng, lat, lng);
+        if (distance > 20000) continue;
+        const kind = search.entry.kind;
+        const features = [
+          category,
+          distanceLabel(distance),
+          ...matchFeatures(kind, action),
+        ].filter(Boolean);
+
+        const address = asString(place.road_address_name) || asString(place.address_name);
+        const externalId = asString(place.id) || `${compact(name)}:${lat}:${lng}`;
+
+        candidates.push({
+          origin: 'external',
+          key: `${kind}:external:${externalId}`,
+          relevance,
+          place: {
+            name,
+            distance_m: distance,
+            category: category || '지역 업체',
+            address,
+            phone: asString(place.phone) || null,
+            place_url: asString(place.place_url) || null,
+            latitude: lat,
+            longitude: lng,
+            kind,
+            features,
+            matched_items: search.entry.items,
+            matched_queries: [search.entry.query],
+          },
+        });
+      }
     }
-  }));
-  const responses = searches.flatMap(search => search.items);
-  const seen = new Set<string>();
-  const allExternal = responses.flat().flatMap(({ place, kind }: { place: Record<string, unknown>; kind: SearchKind }) => {
-    const key = `${kind}:${String(place.id || `${place.x}:${place.y}`)}`;
-    if (seen.has(key)) return [];
-    seen.add(key);
-    const distance = Number(place.distance);
-    return [{
-      name: place.place_name, distance_m: Number.isFinite(distance) ? distance : null,
-      category: place.category_name || '지역 업체', address: place.road_address_name || place.address_name || '',
-      phone: place.phone || null, place_url: place.place_url || null,
-      latitude: Number(place.y), longitude: Number(place.x), kind,
-      features: [place.category_name, Number.isFinite(distance) ? `우리집에서 ${distance < 1000 ? `${distance}m` : `${(distance / 1000).toFixed(1)}km`}` : null].filter(Boolean),
-    }];
-  }).sort((a, b) => (a.distance_m ?? Number.MAX_SAFE_INTEGER) - (b.distance_m ?? Number.MAX_SAFE_INTEGER));
-  const external = (
-  ['supplies', 'service'] as SearchKind[]
-)
-  .filter(kind => allowedKinds.has(kind))
-  .flatMap(kind =>
-    allExternal
-      .filter(place => place.kind === kind)
-      .slice(0, 10),
-  );
-  const warning = searches.some(search => !search.ok)
+  }
+
+  const warning = partialFailure
     ? '일부 외부 지역검색을 불러오지 못해 확인 가능한 업체만 표시합니다.'
     : undefined;
-  return json({ internal, external, warning });
+
+  return json({ ...selectPlaces(candidates), warning });
 });

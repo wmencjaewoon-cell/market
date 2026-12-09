@@ -129,17 +129,35 @@ export default function AsAnalysisResult({ result }: { result: AnalysisResult })
     )
   : null}
 
-{isComplex
-  ? list(
-      '전문가 작업 시 예상되는 공구·준비물',
-      result.professional_tools,
-    )
-  : null}
+{needsProfessional &&
+(
+  (isComplex &&
+    result.professional_tools?.length > 0) ||
+  result.likely_parts?.length > 0
+) ? (
+  <View style={styles.section}>
+    <Text style={styles.title}>
+      수리에 필요할 수 있는 물품
+    </Text>
 
-{list(
-  '예상되는 부품·자재',
-  result.likely_parts,
-)}
+    {isComplex
+      ? list(
+          '전문가 작업용 공구 및 준비물',
+          result.professional_tools,
+        )
+      : null}
+
+    {list(
+      '예상 교체 제품·부품·자재',
+      result.likely_parts,
+    )}
+
+    <Text style={styles.muted}>
+      전문가 점검 후 실제 교체 필요 여부와
+      제품 규격 및 호환성을 확인해 주세요.
+    </Text>
+  </View>
+) : null}
 
 {list(
   '추가 확인이 필요한 내용',
@@ -160,13 +178,38 @@ approvedGuide === guideRevision ? (
   </>
 ) : null}
 
-{result.recommended_action === 'self_repair' &&
+{isSelfRepair &&
 result.procedure_source === 'ai' ? (
   <>
-    {list('필요한 공구', result.tools)}
-    {list('필요한 부품', result.parts)}
-    {list('셀프 수리 방법', result.repair_steps, true)}
-    {list('작업을 중단해야 하는 경우', result.stop_conditions)}
+    {(result.tools?.length > 0 ||
+      result.parts?.length > 0) ? (
+      <View style={styles.section}>
+        <Text style={styles.title}>
+          수리에 필요한 물품
+        </Text>
+
+        {list(
+          '공구 및 준비물',
+          result.tools,
+        )}
+
+        {list(
+          '교체 제품·부품·자재',
+          result.parts,
+        )}
+      </View>
+    ) : null}
+
+    {list(
+      '셀프 수리 방법',
+      result.repair_steps,
+      true,
+    )}
+
+    {list(
+      '작업을 중단해야 하는 경우',
+      result.stop_conditions,
+    )}
   </>
 ) : null}
 

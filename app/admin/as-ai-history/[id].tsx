@@ -10,13 +10,14 @@ import { deleteAdminAsAiAnalysis, fetchAdminAsAiDetail, fetchAdminAsAiMediaUrl, 
 
 const resultFields = [
   'issue_area', 'problem_summary', 'observations', 'possible_causes', 'risk_level', 'recommended_action',
-  'repairability', 'reason', 'clarification', 'limitations', 'tools', 'parts', 'repair_steps',
+  'repairability', 'reason', 'follow_up_questions', 'clarification', 'limitations', 'tools', 'parts', 'repair_steps',
   'stop_conditions', 'procedure_source', 'safety_warning',
 ] as const;
 const labels: Record<string, string> = {
   issue_area: '문제 영역', problem_summary: '문제 요약', observations: '관찰 내용', possible_causes: '가능한 원인',
   risk_level: '위험 수준', recommended_action: '권장 조치', repairability: '수리 가능성', reason: '판단 이유',
-  clarification: '추가 확인', limitations: '분석 한계', tools: '준비 도구', parts: '필요 부품', repair_steps: '수리 절차',
+  follow_up_questions: '추가로 확인할 내용', clarification: '추가 질문', limitations: '분석 한계',
+  tools: '준비 도구', parts: '필요 부품', repair_steps: '수리 절차',
   stop_conditions: '중단 조건', procedure_source: '절차 출처', safety_warning: '안전 경고',
 };
 
@@ -99,14 +100,21 @@ export default function AdminAsAiDetailScreen() {
       <Field label="분석 날짜" value={new Date(detail.created_at).toLocaleString('ko-KR')} styles={styles} /><Field label="상태" value={detail.status} styles={styles} />
       <Field label="사용 모델" value={detail.model} styles={styles} />{detail.error_message ? <Field label="실패 사유" value={detail.error_message} styles={styles} /> : null}
     </Section>
-    <Section title="사용자 입력" styles={styles}>
-      <Field label="categories" value={input.categories} styles={styles} /><Field label="symptoms" value={input.symptoms} styles={styles} />
-      <Field label="description" value={input.description} styles={styles} /><Field label="safety_answer" value={input.safety_answer} styles={styles} />
-      <Field label="hazards" value={input.hazards} styles={styles} />
+    <Section title="사용자 질문" styles={styles}>
+      <Field label="질문 내용" value={input.description} styles={styles} />
+      <Field label="선택한 분야" value={input.categories} styles={styles} /><Field label="선택한 증상" value={input.symptoms} styles={styles} />
+      <Field label="안전 확인 응답" value={input.safety_answer} styles={styles} /><Field label="위험 요소" value={input.hazards} styles={styles} />
+      {input.clarification_answer ? <>
+        <Field label="추가 질문" value={input.clarification_answer.question} styles={styles} />
+        <Field label="사용자가 선택한 답변" value={input.clarification_answer.label} styles={styles} />
+      </> : null}
       {input.home_id ? <View style={styles.privateBox}><Text style={styles.privateTitle}>선택한 집 · 상세에서만 표시</Text>{home ? <>
         <Field label="집 이름" value={home.name} styles={styles} /><Field label="주소" value={[home.road_address || home.jibun_address, home.detail_address].filter(Boolean).join(' ')} styles={styles} />
         <Field label="건물 정보" value={[home.building_name, home.building_type, home.area_pyeong ? `${home.area_pyeong}평` : null, home.building_year ? `${home.building_year}년` : null].filter(Boolean).join(' · ')} styles={styles} />
       </> : <Text style={styles.muted}>삭제되었거나 확인할 수 없는 집입니다. ({input.home_id})</Text>}</View> : <Field label="선택한 집" value="없음" styles={styles} />}
+    </Section>
+    <Section title={result.source === 'safety_policy' ? '안전 안내' : 'AI 답변'} styles={styles}>
+      {detail.result ? <>{resultFields.map(key => <Field key={key} label={labels[key]} value={result[key]} styles={styles} />)}{extraResultFields.map(key => <Field key={key} label={key} value={result[key]} styles={styles} />)}</> : <Text style={styles.muted}>저장된 최종 답변이 없습니다.</Text>}
     </Section>
     <Section title={`첨부파일 (${detail.media.length})`} styles={styles}>
       <Text style={styles.muted}>관리자 권한 확인 후 발급된 5분 만료 Signed URL로만 표시됩니다.</Text>
@@ -114,9 +122,6 @@ export default function AdminAsAiDetailScreen() {
         const uri = urls[media.path]; const isVideo = media.mime_type.startsWith('video/');
         return <View key={media.path} style={styles.mediaItem}>{!uri ? <View style={styles.mediaLoading}><ActivityIndicator color={theme.primary} /><Text style={styles.muted}>임시 주소 발급 실패</Text></View> : isVideo ? <VideoAttachment uri={uri} name={`영상 ${media.sort_order + 1}`} duration={media.duration_seconds} /> : <TouchableOpacity accessibilityRole="button" accessibilityLabel={`사진 ${media.sort_order + 1} 확대`} onPress={() => setPreview(uri)}><Image source={{ uri }} style={styles.image} resizeMode="cover" /></TouchableOpacity>}<Text style={styles.mediaMeta}>{media.mime_type} · {(media.bytes / 1024 / 1024).toFixed(1)}MB</Text></View>;
       })}</View>
-    </Section>
-    <Section title="AI 최종 답변" styles={styles}>
-      {detail.result ? <>{resultFields.map(key => <Field key={key} label={labels[key]} value={result[key]} styles={styles} />)}{extraResultFields.map(key => <Field key={key} label={key} value={result[key]} styles={styles} />)}</> : <Text style={styles.muted}>저장된 최종 답변이 없습니다.</Text>}
     </Section>
     <Section title="문의 연결" styles={styles}>
       {request ? <><Field label="문의번호" value={request.id} styles={styles} /><Field label="상태" value={request.status} styles={styles} /><Field label="접수일" value={new Date(request.created_at).toLocaleString('ko-KR')} styles={styles} /><Field label="업체" value={request.store?.display_name || request.store?.email || '미배정'} styles={styles} /><Field label="담당자" value={request.staff?.display_name || '미배정'} styles={styles} /><TouchableOpacity style={styles.button} onPress={() => router.push(`/admin?tab=estimates&requestId=${request.id}` as any)}><Text style={styles.buttonText}>문의 상세 보기</Text><Ionicons name="chevron-forward" size={18} color={theme.primaryText} /></TouchableOpacity></> : <Text style={styles.value}>이 사용자는 AI 답변만 확인하고 별도 문의를 접수하지 않았습니다.</Text>}

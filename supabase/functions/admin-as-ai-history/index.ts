@@ -44,7 +44,73 @@ Deno.serve(async req => {
 
   let body: Record<string, any>;
   try { body = await req.json(); } catch { return json({ error: '잘못된 요청입니다.' }, 400); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: '잘못된 요청입니다.' }, 400);
   const action = typeof body.action === 'string' ? body.action : '';
+  const offset = Number.isInteger(body.offset) ? Math.max(0, Math.min(body.offset, 2_147_483_647)) : 0;
+  const limit = Number.isInteger(body.limit) ? Math.max(1, Math.min(body.limit, 50)) : 30;
+
+  if (action === 'search-users' || action === 'users') {
+    const search = typeof body.search === 'string' ? body.search.trim().slice(0, 120) : '';
+    const sort = action === 'users' ? 'recent' : body.sort === 'least_used' ? 'least_used' : 'most_used';
+    const { data: summaries, error } = await db.rpc('admin_search_as_ai_users', {
+      p_search: search,
+      p_sort: sort,
+      p_offset: offset,
+      p_limit: limit + 1,
+    });
+    if (error?.code === 'PGRST202' || error?.code === '42883') {
+      return json({ error: 'AI 사용내역 DB 업데이트가 필요합니다. 사용자 검색용 SQL을 적용해 주세요.' }, 503);
+    }
+    if (error) return json({ error: '사용자별 AI 분석 횟수를 조회하지 못했습니다.' }, 500);
+    const rows = summaries ?? [];
+    return json({
+      users: rows.slice(0, limit).map((row: Record<string, any>) => ({
+        user_id: row.user_id,
+        user: { display_name: row.display_name, email: row.email },
+        analysis_count: Number(row.analysis_count),
+        completed_count: Number(row.completed_count),
+        failed_count: Number(row.failed_count),
+        inquiry_count: Number(row.inquiry_count),
+        latest_at: row.latest_at,
+      })),
+      has_more: rows.length > limit,
+    });
+  }
+
+  if (action === 'user-history') {
+    const userId = typeof body.user_id === 'string' ? body.user_id.toLowerCase() : '';
+    if (!uuid.test(userId)) return json({ error: '사용자 ID가 올바르지 않습니다.' }, 400);
+    const { data: analyses, error, count } = await db.from('as_ai_analyses').select(
+      'id,user_id,input_payload,status,result,model,created_at,completed_at,error_message,linked_request_id',
+      { count: 'exact' },
+    ).eq('user_id', userId).order('created_at', { ascending: false })
+      .order('id', { ascending: false }).range(offset, offset + limit - 1);
+    if (error) return json({ error: '사용자의 AI 분석 기록을 조회하지 못했습니다.' }, 500);
+    const page = analyses ?? [];
+    const ids = page.map(row => row.id);
+    const [{ data: media, error: mediaError }, { data: requests, error: requestError }, { data: profiles, error: profileError }] = await Promise.all([
+      ids.length ? db.from('as_ai_media').select('analysis_id').in('analysis_id', ids) : Promise.resolve({ data: [], error: null }),
+      ids.length ? db.from('estimate_requests').select('id,ai_analysis_id').in('ai_analysis_id', ids) : Promise.resolve({ data: [], error: null }),
+      db.from('profiles').select('id,display_name,email').eq('id', userId),
+    ]);
+    if (mediaError || requestError || profileError) return json({ error: '사용자의 AI 분석 연결 정보를 조회하지 못했습니다.' }, 500);
+    const mediaCounts = new Map<string, number>();
+    for (const row of media ?? []) mediaCounts.set(row.analysis_id, (mediaCounts.get(row.analysis_id) ?? 0) + 1);
+    const requestIds = new Map((requests ?? []).map(row => [row.ai_analysis_id, row.id]));
+    const users = profileMap(profiles);
+    return json({
+      user_id: userId,
+      user: users.get(userId) ?? null,
+      total: count ?? 0,
+      items: page.map(row => ({
+        ...row,
+        user: users.get(userId) ?? null,
+        media_count: mediaCounts.get(row.id) ?? 0,
+        estimate_request_id: requestIds.get(row.id) ?? row.linked_request_id ?? null,
+      })),
+      has_more: offset + page.length < (count ?? 0),
+    });
+  }
 
   if (action === 'delete-estimate') {
     const requestId = Number(body.estimate_request_id);
@@ -80,8 +146,6 @@ Deno.serve(async req => {
 
   if (action === 'list') {
     const filter = typeof body.filter === 'string' && filters.has(body.filter) ? body.filter : 'all';
-    const offset = Number.isInteger(body.offset) ? Math.max(0, Math.min(body.offset, 100000)) : 0;
-    const limit = Number.isInteger(body.limit) ? Math.max(1, Math.min(body.limit, 50)) : 30;
     let query = db.from('as_ai_analyses').select(
       'id,user_id,input_payload,status,result,model,created_at,completed_at,error_message,linked_request_id',
     );
@@ -119,7 +183,8 @@ Deno.serve(async req => {
   }
 
   const id = typeof body.id === 'string' ? body.id : '';
-  if (!uuid.test(id)) return json({ error: '분석 ID가 올바르지 않습니다.' }, 400);
+  const needsAnalysisId = action === 'detail' || action === 'media-url' || action === 'delete-analysis';
+  if (needsAnalysisId && !uuid.test(id)) return json({ error: '분석 ID가 올바르지 않습니다.' }, 400);
 
   if (action === 'delete-analysis') {
     const { data: analysis, error: analysisError } = await db.from('as_ai_analyses')
@@ -193,5 +258,5 @@ Deno.serve(async req => {
     });
   }
 
-  return json({ error: '지원하지 않는 작업입니다.' }, 400);
+  return json({ error: '지원하지 않는 작업입니다.', code: 'UNSUPPORTED_ACTION' }, 400);
 });

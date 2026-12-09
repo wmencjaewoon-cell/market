@@ -80,6 +80,11 @@ export type AsClarificationAnswer = {
 };
 
 
+export type AsPurchaseSearch = {
+  item: string;
+  store_types: string[];
+};
+
 export type AsModelResult = {
   issue_area: string;
 
@@ -139,6 +144,10 @@ export type AsModelResult = {
   repair_steps: string[];
 
   stop_conditions: string[];
+
+  // AI가 판단한 판매점 유형 및 수리 업체 검색어입니다.
+  purchase_search: AsPurchaseSearch[];
+  service_search: string[];
 
   guide_key: AsGuideKey | null;
 };
@@ -211,6 +220,73 @@ function choice<T extends string>(value: unknown, allowed: readonly T[]): T {
   if (typeof value !== 'string' || !allowed.includes(value as T)) throw new Error('알 수 없는 분석 분류입니다.');
   return value as T;
 }
+// 검색 힌트는 부가 정보이므로, 누락되거나 잘못된 항목은
+// 분석 전체를 실패시키지 않고 제외합니다. report.py와 동일한 제한입니다.
+function parseSearchTerms(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue;
+    const term = entry.trim();
+    if (
+      !/^[가-힣A-Za-z0-9][가-힣A-Za-z0-9 ·&()\-]{0,39}$/.test(term)
+      || !/[가-힣A-Za-z]/.test(term)
+    ) continue;
+
+    const cleaned = term.replace(/ +/g, ' ');
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(cleaned);
+    if (result.length >= 4) break;
+  }
+  return result;
+}
+
+function parsePurchaseSearch(value: unknown): AsPurchaseSearch[] {
+  if (!Array.isArray(value)) return [];
+
+  const result: AsPurchaseSearch[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const data = entry as Record<string, unknown>;
+    if (typeof data.item !== 'string') continue;
+    const item = data.item.trim();
+    if (!item || item.length > 160) continue;
+    const storeTypes = parseSearchTerms(data.store_types);
+    const key = item.toLowerCase();
+    if (!storeTypes.length || seen.has(key)) continue;
+    seen.add(key);
+    result.push({ item, store_types: storeTypes });
+    if (result.length >= 6) break;
+  }
+  return result;
+}
+
+function isSearchableAction(action: AsRecommendation): boolean {
+  return action === 'self_repair'
+    || action === 'complex'
+    || action === 'expert_required';
+}
+
+// 최종 결과에 실제 남은 물품만 검색에 사용합니다.
+// 물품별 판매점 매핑은 하드코딩하지 않습니다.
+function filterPurchaseSearch(
+  entries: AsPurchaseSearch[],
+  allowedItems: string[],
+): AsPurchaseSearch[] {
+  const allowed = new Map(
+    allowedItems.map(item => [item.trim().toLowerCase(), item]),
+  );
+  return entries.flatMap(entry => {
+    const item = allowed.get(entry.item.toLowerCase());
+    return item === undefined ? [] : [{ ...entry, item }];
+  });
+}
+
 function parseClarification(
   value: unknown,
 ): AsClarification | null {
@@ -701,6 +777,12 @@ export function parseModelResult(
           600,
         ),
 
+      purchase_search:
+        parsePurchaseSearch(data.purchase_search),
+
+      service_search:
+        parseSearchTerms(data.service_search),
+
       guide_key:
         data.guide_key === null
           ? null
@@ -799,7 +881,10 @@ export function safetyOnlyResult(
     repair_steps: [],
 
     stop_conditions: [],
-    
+
+    purchase_search: [],
+    service_search: [],
+
     diy_possible:
       false,
 
@@ -957,21 +1042,22 @@ export function applyAsSafetyPolicy(
 
 
   if (preliminary) {
-    return preliminary;
-  }
+  console.log('AS INPUT SAFETY BLOCK', {
+    hazards: preliminary.hazards,
+    action: preliminary.recommended_action,
+  });
+
+  return preliminary;
+}
 
 
   const model =
     parseModelResult(raw);
 
 
-  const evidence = [
-    model.issue_area,
-    model.problem_summary,
-    ...model.observations,
-    ...model.possible_causes,
-    model.reason,
-  ].join(' ');
+  // 예상 원인이나 설명은 실제 위험 증거로 취급하지 않습니다.
+  // 실제 관찰된 내용만 추가 위험 키워드 검사에 사용합니다.
+  const evidence = model.observations.join(' ');
 
 
   const clarificationText =
@@ -1001,6 +1087,14 @@ export function applyAsSafetyPolicy(
       ),
     ]),
   ];
+  console.log('AS SAFETY POLICY', {
+  model_action: model.recommended_action,
+  model_hazards: model.hazards,
+  model_risk_level: model.risk_level,
+  detected_hazards: detectAsHazards(evidence),
+  final_hazards: hazards,
+  clarification: model.clarification,
+});
 
 
   /*
@@ -1031,6 +1125,13 @@ export function applyAsSafetyPolicy(
     return {
       ...safe,
       source: 'ai',
+      // 위험 판정은 유지합니다. 긴급 상황이 아닌 전문가 문의에만
+      // 형식이 검증된 기존 업체 검색어를 전달합니다.
+      service_search:
+        safe.recommended_action === 'expert_required'
+        && isSearchableAction(model.recommended_action)
+          ? model.service_search
+          : [],
     };
   }
 
@@ -1107,12 +1208,28 @@ export function applyAsSafetyPolicy(
    * 검수 가이드가 없는 경우에만
    * AI가 만든 절차 내용을 검사합니다.
    */
-  const procedureBlocked =
-    action === 'self_repair'
-    && !guide
-    && hasForbiddenProcedure(
-      model,
-    );
+  const unsupportedLightRepair =
+  input.clarification_answer?.value === 'integrated_light'
+  || input.clarification_answer?.value === 'multiple_power_failure';
+
+const replacementWithoutParts =
+  model.parts.length === 0
+  && model.repair_steps.some(step =>
+    /교체(?:합니다|하세요|해\s*주세요)|바꿉니다|바꾸세요|바꿔\s*주세요/.test(step),
+  );
+
+const procedureBlocked =
+  action === 'self_repair'
+  && (
+    unsupportedLightRepair
+    || (
+      !guide
+      && (
+        hasForbiddenProcedure(model)
+        || replacementWithoutParts
+      )
+    )
+  );
 
 
   if (procedureBlocked) {
@@ -1223,7 +1340,7 @@ if (
   const safeChecks =
     advisoryAllowed
     && !safetyUncertain
-    && finalRiskLevel !== 'high'
+    // high risk has already returned through safetyOnlyResult above.
       ? model.safe_checks.filter(
           item =>
             !hasForbiddenSafeCheck(
@@ -1252,6 +1369,27 @@ if (
       ? model.repair_overview
       : [];
 
+  // Python의 후처리 이후에도 이곳에서 판정이나 준비물이 달라질 수
+  // 있으므로 최종 안전 정책과 실제 노출 목록을 기준으로 재검증합니다.
+  const searchAllowed = isSearchableAction(action)
+    && isSearchableAction(model.recommended_action);
+
+  const purchaseAllowed = searchAllowed
+    && action === model.recommended_action
+    && input.safety_answer === 'none'
+    && !procedureBlocked
+    && !safetyUncertain
+    && hazards.length === 0
+    && (finalRiskLevel === 'low' || finalRiskLevel === 'medium');
+
+  const purchaseSearch = purchaseAllowed
+    ? filterPurchaseSearch(
+        model.purchase_search,
+        action === 'self_repair' ? [...tools, ...parts] : likelyParts,
+      )
+    : [];
+
+  const serviceSearch = searchAllowed ? model.service_search : [];
 
   return {
     ...descriptive,
@@ -1270,6 +1408,11 @@ if (
 
     risk_level:
       finalRiskLevel,
+
+    repairability:
+      procedureBlocked
+        ? 'unknown'
+        : model.repairability,
 
     observations:
       textOnly
@@ -1318,6 +1461,12 @@ if (
 
     stop_conditions:
       stopConditions,
+
+    purchase_search:
+      purchaseSearch,
+
+    service_search:
+      serviceSearch,
 
     diy_possible:
       action === 'needs_more_info'
@@ -1657,6 +1806,43 @@ repair_overview: {
       },
     },
 
+    purchase_search: {
+      type: 'array',
+      maxItems: 6,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          item: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 160,
+          },
+          store_types: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 4,
+            items: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 40,
+            },
+          },
+        },
+        required: ['item', 'store_types'],
+      },
+    },
+
+    service_search: {
+      type: 'array',
+      maxItems: 4,
+      items: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 40,
+      },
+    },
+
     guide_key: {
       type: [
         'string',
@@ -1692,6 +1878,8 @@ repair_overview: {
   'parts',
   'repair_steps',
   'stop_conditions',
+  'purchase_search',
+  'service_search',
   'guide_key',
 ],
 };
