@@ -43,10 +43,7 @@ export type AsAnalysisInput = {
 
   media: AsMediaSpec[];
 
-  /*
-   * 최초 분석에서는 null 또는 생략.
-   * clarification 버튼 선택 후 재분석할 때 사용.
-   */
+  // Only the server appends previous answers after validating the active card.
   clarification_history?: AsClarificationAnswer[];
   clarification_answer?:
     AsClarificationAnswer | null;
@@ -299,8 +296,10 @@ export function clarificationAnswers(input?: AsAnalysisInput): AsClarificationAn
 
 // Market accepts one structured answer. Provide earlier turns as user context.
 export function coreDescription(input: AsAnalysisInput) {
+  // Core scans the description for observed hazards. Do not turn the AI's
+  // hypothetical safety questions into evidence.
   return [input.description, ...(input.clarification_history ?? []).map(
-    answer => `추가 질문: ${answer.question}\n사용자 답변: ${answer.label}`,
+    answer => `이전 답변: ${answer.label}`,
   )].filter(Boolean).join('\n');
 }
 
@@ -320,7 +319,7 @@ function parseClarification(value: unknown): AsClarification | null {
     if (options.some(item => item.value === value || questionKey(item.label) === questionKey(label))) continue;
     options.push({ value, label });
   }
-  return { question, options };
+  return options.length >= 2 ? { question, options } : null;
 }
 
 function parseClarificationAnswer(
@@ -861,9 +860,9 @@ export function inputSafetyResult(
   input: AsAnalysisInput,
 ): AsAnalysisResult | null {
 
-  // A broad category can include multiple trades. Only user observations and
-  // explicit hazard selections are evidence of an actual hazard.
+  // A combined trade category alone cannot establish which of its trades is affected.
   const value = [
+    ...input.categories.filter(category => !category.includes('/')),
     ...input.symptoms,
     input.description,
     ...clarificationAnswers(input).map(answer => answer.label),
@@ -988,15 +987,7 @@ export function applyAsSafetyPolicy(
     inputSafetyResult(input);
 
 
-  if (preliminary) {
-  console.log('AS INPUT SAFETY BLOCK', {
-    hazards: preliminary.hazards,
-    action: preliminary.recommended_action,
-  });
-
-  return preliminary;
-}
-
+  if (preliminary) return preliminary;
 
   const model =
     parseModelResult(raw);
@@ -1095,11 +1086,8 @@ export function applyAsSafetyPolicy(
     );
 
 
-  const safetyUncertain =
-  input.safety_answer !== 'none'
-  || model.safety_uncertain
-  || safetyQuestionPending
-  || model.risk_level === 'unknown';
+  const safetyUncertain = input.safety_answer !== 'none'
+    || model.safety_uncertain || safetyQuestionPending || model.risk_level === 'unknown';
 
 
   /*
@@ -1267,7 +1255,7 @@ if (
   } = model;
 
 
-  const limitations = textOnly
+  const limitations = textOnly && !descriptive.limitations.some(item => /사진[·/]영상 없이/.test(item))
     ? ['사진·영상 없이 작성한 증상만으로 추정했습니다.', ...descriptive.limitations]
     : descriptive.limitations;
 
@@ -1388,17 +1376,21 @@ if (
     reason:
       procedureBlocked
         ? '안전 기준상 직접 수리 절차를 제공할 수 없어 전문가 확인을 권장합니다.'
-        : model.reason,
+        : action === 'expert_required' && (model.recommended_action === 'needs_more_info' || model.recommended_action === 'self_repair')
+          ? '현재 정보로는 안전한 작업 범위를 확정하기 어려워 전문가 점검이 필요합니다.'
+          : model.reason,
 
     follow_up_questions:
       action === 'needs_more_info'
         ? []
-        : model.follow_up_questions.filter(question => !asked.has(questionKey(question))),
+        : model.follow_up_questions.filter(question => {
+            const key = questionKey(question);
+            if (asked.has(key)) return false;
+            asked.add(key);
+            return true;
+          }),
 
-      clarification:
-        action === 'needs_more_info'
-          ? clarification
-          : null,
+    clarification: action === 'needs_more_info' ? clarification : null,
 
     tools,
 

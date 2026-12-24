@@ -437,13 +437,20 @@ Deno.serve(async req => {
 
   const analysisId = asString(body.analysis_id);
   const homeId = asString(body.home_id);
-  if (!uuid.test(analysisId) || !uuid.test(homeId)) {
+  // A local safety stop has no analysis row or AI consent. Only accept known
+  // hazard codes, never caller-supplied search terms, products or coordinates.
+  const hazards = stringItems(body.policy_hazards);
+  const localPolicy = !analysisId && hazards.length > 0 && hazards.length <= 7 && hazardServiceTerms(hazards).length > 0;
+  if ((!localPolicy && !uuid.test(analysisId)) || !uuid.test(homeId)) {
     return json({ error: '분석 또는 집 번호가 올바르지 않습니다.' }, 400);
   }
 
   const db = createClient(url, serviceKey, { auth: { persistSession: false } });
   const [{ data: analysis, error: analysisError }, { data: home, error: homeError }] = await Promise.all([
-    db.from('as_ai_analyses').select('id,status,result,input_payload')
+    localPolicy ? { data: {
+      status: 'completed', input_payload: { home_id: homeId, hazards },
+      result: { recommended_action: 'expert_required', hazards, safety_uncertain: true },
+    }, error: null } : db.from('as_ai_analyses').select('id,status,result,input_payload')
       .eq('id', analysisId).eq('user_id', user.id).maybeSingle(),
     db.from('user_homes').select('id,latitude,longitude')
       .eq('id', homeId).eq('user_id', user.id).maybeSingle(),

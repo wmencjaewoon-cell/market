@@ -176,7 +176,12 @@ const maxAttachments =
   const showContact = !stagedAs || inquiryStep === 'consult';
   const [analysisSelection, setAnalysisSelection] = useState<{ id: string; fingerprint: string } | null>(null);
   const analysisFingerprint = JSON.stringify([selectedHomeId, selectedCategories, selectedSymptoms, description, mediaAssets.map(asset => [asset.uri, asset.fileSize, asset.duration])]);
-  useEffect(() => { setAnalysisSelection(null); }, [analysisFingerprint]);
+  useEffect(() => {
+    setAnalysisSelection(null);
+    // A home change can also arrive from a focus refresh while a report is open.
+    setInquiryStep(current => current === 'answer' ? 'question' : current);
+    setConsultFrom('question');
+  }, [analysisFingerprint]);
   const linkedAnalysisId = stagedAs && !skipAI && analysisSelection?.fingerprint === analysisFingerprint ? analysisSelection.id : null;
   const selectAnalysis = useCallback((id: string | null) => {
     setAnalysisSelection(id ? { id, fingerprint: analysisFingerprint } : null);

@@ -89,7 +89,7 @@ export default function NearbyAsPlaces({
   homeId,
   result,
 }: {
-  analysisId: string;
+  analysisId?: string;
   homeId: string | null | undefined;
   result: AnalysisResult;
 }) {
@@ -148,7 +148,8 @@ export default function NearbyAsPlaces({
     setState({ requestKey, places: [], busy: true, error: '' });
 
     void supabase.functions.invoke('nearby-as-places', {
-      body: { analysis_id: analysisId, home_id: homeId },
+      body: analysisId ? { analysis_id: analysisId, home_id: homeId }
+        : { policy_hazards: result.hazards, home_id: homeId },
     })
       .then(({ data, error: invokeError }) => {
         if (!active) return;
@@ -183,7 +184,7 @@ export default function NearbyAsPlaces({
       });
 
     return () => { active = false; };
-  }, [analysisId, homeId, shouldLoadPlaces, requestKey]);
+  }, [analysisId, homeId, shouldLoadPlaces, requestKey, result.hazards]);
 
   if (!shouldLoadPlaces) return null;
 

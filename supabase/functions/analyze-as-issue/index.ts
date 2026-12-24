@@ -1,3 +1,4 @@
+import { parseResources, resourceItems } from '../_shared/asResources.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.4';
 
 import {
@@ -536,6 +537,44 @@ Deno.serve(
       );
     }
 
+
+    if (body.action === 'resources') {
+      const { kind, item } = body;
+      if ((kind !== 'images' && kind !== 'products') || typeof item !== 'string') {
+        return json({ error: '검색 항목을 확인해 주세요.' }, 400);
+      }
+      const { data: analysis, error } = await db.from('as_ai_analyses').select('result,input_payload')
+        .eq('id', id).eq('user_id', user.id).eq('status', 'completed').maybeSingle();
+      const result = analysis?.result;
+      if (error || !result || analysis.input_payload?.safety_answer !== 'none'
+        || !resourceItems(result, kind).includes(item)) {
+        return json({ error: '본인 분석에 포함된 물품만 검색할 수 있습니다.' }, 403);
+      }
+      if (result.procedure_source === 'guide') {
+        const { data: guide } = await db.from('as_repair_guides').select('reviewed_at')
+          .eq('key', result.guide?.key).eq('status', 'published').not('reviewed_by', 'is', null).maybeSingle();
+        if (!guide?.reviewed_at || guide.reviewed_at !== result.guide?.reviewed_at) {
+          return json({ error: '가이드의 검수 상태를 확인할 수 없습니다.' }, 409);
+        }
+      }
+      try {
+        const base = (Deno.env.get('AS_AI_SEARCH_BASE_URL') || backendUrl.replace(/\/+$/, '') + '/api/v1').replace(/\/+$/, '');
+        const endpoint = new URL(base + '/search/' + kind);
+        endpoint.searchParams.set('query', item);
+        endpoint.searchParams.set('limit', '4');
+        const web = endpoint.pathname.startsWith('/api/v1/web/');
+        if (web && endpoint.protocol !== 'https:') throw new Error();
+        const response = await fetch(endpoint.href, {
+          headers: web ? { Authorization: auth } : {}, redirect: 'error', signal: AbortSignal.timeout(18000),
+        });
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (!['success', 'partial', 'no_results'].includes(data.status)) throw new Error();
+        return json({ resources: parseResources(kind, data) });
+      } catch {
+        return json({ error: '검색 서버에 연결하지 못했습니다.' }, 502);
+      }
+    }
 
     if (body.action === 'clarify') {
       const question = typeof body.question === 'string' ? body.question.trim() : '';

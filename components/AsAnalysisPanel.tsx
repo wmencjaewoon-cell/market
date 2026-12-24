@@ -288,8 +288,9 @@ export default function AsAnalysisPanel({ homeId, assets, description, categorie
           {pending && !busy && !needsNewAnalysis ? <TouchableOpacity style={styles.button} accessibilityRole="button"
             onPress={() => void answerClarification(pending)}><Text style={styles.buttonText}>결과 다시 확인</Text></TouchableOpacity> : null}
         </View> : <>
-          <AsAnalysisResult result={(record?.result ?? policyAnswer)!} />
-          {record?.result ? <NearbyAsPlaces analysisId={record.id} homeId={homeId} result={record.result} /> : null}
+          <AsAnalysisResult result={(record?.result ?? policyAnswer)!} analysisId={record?.id} />
+          {record?.result || (user && policyAnswer?.recommended_action === 'expert_required')
+            ? <NearbyAsPlaces analysisId={record?.id} homeId={homeId} result={(record?.result ?? policyAnswer)!} /> : null}
         </>}
         <TouchableOpacity style={styles.button} disabled={busy || disabled} accessibilityRole="button" onPress={onConsult}>
           <Ionicons name="chatbubble-outline" size={19} color={theme.primaryText} />

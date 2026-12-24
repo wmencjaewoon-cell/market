@@ -16,7 +16,7 @@ async function withHandler(overrides, callback) {
   const previous = global.Deno;
   const originalFetch = global.fetch;
   global.fetch = async (url, init) => {
-    calls.push({ url, payload: JSON.parse(init.body) });
+    calls.push({ url, headers: init.headers, payload: init.body ? JSON.parse(init.body) : null });
     return overrides.response ?? Response.json({ accepted: true, analysis_id: analysisId }, { status: 202 });
   };
   let handler;
@@ -38,11 +38,13 @@ async function withHandler(overrides, callback) {
         eq: (field, value) => { filters.push([field, value]); return builder; },
         neq: (field, value) => { filters.push([field, 'neq', value]); return builder; },
         not: () => builder,
+        limit: () => builder,
         order: () => builder,
         update: values => { calls.push({ table, values, filters }); return builder; },
         then: (resolve, reject) => Promise.resolve({ data: table === 'as_ai_media' ? overrides.media ?? [] : [], error: null }).then(resolve, reject),
         maybeSingle: async () => {
           calls.push({ table, filters });
+          if (table === 'user_homes' && overrides.home) return { data: overrides.home };
           if (table === 'profiles') return { data: { status: overrides.status || 'active', role: overrides.role === undefined ? 'admin' : overrides.role }, error: null };
           return { data: overrides.missing ? null : row, error: null };
         },
@@ -69,7 +71,7 @@ async function withHandler(overrides, callback) {
   };
   global.Deno = { env: { get: name => environment[name] }, serve: fn => { handler = fn; } };
   try {
-    load(path.resolve(__dirname, '../supabase/functions', overrides.callback ? 'complete-as-ai-analysis/index.ts' : 'analyze-as-issue/index.ts'));
+    load(path.resolve(__dirname, '../supabase/functions', overrides.nearby ? 'nearby-as-places/index.ts' : overrides.callback ? 'complete-as-ai-analysis/index.ts' : 'analyze-as-issue/index.ts'));
     const invoke = (body, authenticated = true) => handler(new Request('https://test.invalid/function', {
       method: 'POST', headers: { 'Content-Type': 'application/json', ...(authenticated ? { Authorization: 'Bearer test', 'X-WMENC-AI-SECRET': 'callback' } : {}) }, body: JSON.stringify(body),
     }));
@@ -300,4 +302,56 @@ test('prepare blocks exhausted or expired attachment drafts before returning upl
       assert.equal((await response.json()).analysis.status, status);
     });
   }
+});
+
+test('resource search uses only safe report items and never forwards private data to public search', async () => {
+  const result = { recommended_action: 'self_repair', risk_level: 'low', diy_possible: true,
+    hazards: [], safety_uncertain: false, procedure_source: 'ai', issue_area: '수납장',
+    tools: [], parts: ['손잡이'], purchase_search: [{ item: '손잡이' }, { item: '위조' }] };
+  const request = { action: 'resources', id: analysisId, kind: 'products', item: '손잡이' };
+  for (const change of [{ safety_uncertain: true }, { hazards: ['gas'] }, { recommended_action: 'expert_required' }, { risk_level: 'high' }]) {
+    await withHandler({ record: { status: 'completed', result: { ...result, ...change } } }, async (invoke, calls) => {
+      assert.equal((await invoke(request)).status, 403);
+      assert.ok(!calls.some(call => call.url));
+    });
+  }
+  const response = Response.json({ status: 'success', results: [
+    { title: '손잡이', product_url: 'https://store.example/item', link_type: 'product_page', link_status: 'verified' },
+    { title: '위험', product_url: 'javascript:alert(0)', link_type: 'product_page', link_status: 'verified' },
+    { title: '품절', product_url: 'https://store.example/bad', link_type: 'product_page', link_status: 'removed_or_discontinued' },
+  ], merchant_search_links: [{ merchant: '판매처', url: 'https://store.example/search' }] });
+  await withHandler({ record: { status: 'completed', result }, response }, async (invoke, calls) => {
+    assert.equal((await invoke({ ...request, item: '위조' })).status, 403);
+    const { resources } = await (await invoke(request)).json();
+    assert.deepEqual(resources.map(item => item.title), ['손잡이', '판매처 상품 검색']);
+    const call = calls.find(call => call.url);
+    assert.equal(call.url, 'https://core.invalid/api/v1/search/products?query=' + encodeURIComponent('손잡이') + '&limit=4');
+    assert.deepEqual(call.headers, {});
+    assert.ok(calls.find(call => call.table === 'as_ai_analyses').filters.some(([key, value]) => key === 'user_id' && value === owner));
+  });
+  await withHandler({ record: { status: 'completed', result }, response: Response.json({ status: 'partial', results: [
+    { thumbnail_url: 'http://unsafe.invalid', image_url: 'https://img.example/1', source_url: 'https://source.example/item' },
+    { image_url: 'https://127.0.0.1/test' },
+  ] }) }, async invoke => {
+    const { resources } = await (await invoke({ ...request, kind: 'images' })).json();
+    assert.equal(resources.length, 1);
+    assert.equal(resources[0].image, 'https://img.example/1');
+  });
+});
+
+test('local hazard referrals use the authenticated home and only server-selected service searches', async () => {
+  const options = { nearby: true, home: { latitude: 37, longitude: 127 }, env: { KAKAO_REST_API_KEY: 'mock' } };
+  await withHandler(options, async (invoke, calls) => {
+    const body = { home_id: owner, policy_hazards: ['gas'], purchase_search: ['ignored'], latitude: 0 };
+    assert.equal((await invoke({ ...body, policy_hazards: ['forged'] })).status, 400);
+    assert.equal((await invoke(body)).status, 200);
+    assert.ok(calls.find(call => call.table === 'user_homes').filters.some(([key, value]) => key === 'user_id' && value === owner));
+    const searches = calls.filter(call => call.url).map(call => new URL(call.url).searchParams);
+    assert.ok(searches.length);
+    assert.ok(searches.every(params => params.get('y') === '37' && params.get('query').includes('가스')));
+  });
+  await withHandler({ nearby: true, missing: true }, async (invoke, calls) => {
+    assert.equal((await invoke({ home_id: owner, policy_hazards: ['gas'] })).status, 403);
+    assert.ok(!calls.some(call => call.url));
+  });
 });

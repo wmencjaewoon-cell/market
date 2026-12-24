@@ -465,6 +465,7 @@ test('same questions and duplicate options are suppressed across Core rounds', (
   const history = [{ question: '어디에서 새나요', ...card.options[0] }];
   const answered = { ...faucetInput, clarification_history: history, clarification_answer: { question: '언제?', value: 'free_text', label: '어제' } };
   assert.match(policy.coreDescription(answered), /위쪽/);
+  assert.doesNotMatch(policy.coreDescription(answered), /어디에서/);
   assert.equal(policy.applyAsSafetyPolicy(answered, faucetModel, []).recommended_action, 'expert_required');
   assert.equal(policy.inputSafetyResult({ ...answered, clarification_history: [{ ...history[0], label: '가스 냄새' }] }).recommended_action, 'emergency');
 });

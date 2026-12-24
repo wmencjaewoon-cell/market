@@ -77,7 +77,7 @@ export default function MyAsAnalysesScreen() {
         </View>
         <Ionicons name={expanded === item.id ? 'chevron-up' : 'chevron-down'} size={20} color={theme.text} />
       </TouchableOpacity>
-      {expanded === item.id ? item.result ? <AsAnalysisResult result={item.result} /> : <Text style={styles.text}>{item.error_message || '분석이 완료되지 않았습니다.'}</Text> : null}
+      {expanded === item.id ? item.result ? <AsAnalysisResult result={item.result} analysisId={item.id} /> : <Text style={styles.text}>{item.error_message || '분석이 완료되지 않았습니다.'}</Text> : null}
     </View>}
     ListFooterComponent={hasMore ? <TouchableOpacity style={styles.button} disabled={busy} accessibilityRole="button" onPress={() => void load(true)}>{busy ? <ActivityIndicator color={theme.primary} /> : <Ionicons name="chevron-down" size={20} color={theme.primary} />}<Text style={styles.title}>이전 분석 더 보기</Text></TouchableOpacity> : null}
   />;
