@@ -35,7 +35,7 @@ test('analyze Edge Function returns processing after a 202 background acceptance
 test('callback applies safety policy before atomic completion and rejects public callers', () => {
   const source = read('supabase/functions/complete-as-ai-analysis/index.ts');
   const safety = source.indexOf('applyAsSafetyPolicy(');
-  const completion = source.indexOf("db.rpc('complete_as_ai_analysis'");
+  const completion = source.search(/db\.rpc\(\s*'complete_as_ai_analysis'/);
   assert.ok(safety > 0 && completion > safety);
   assert.match(source, /X-WMENC-AI-SECRET/);
   assert.match(source, /fail_as_ai_analysis/);

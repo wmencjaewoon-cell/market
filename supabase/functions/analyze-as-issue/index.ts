@@ -3,6 +3,8 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.4';
 import {
   AS_MEDIA_BUCKET,
   AS_MIME_EXTENSIONS,
+  clarificationAnswers,
+  coreDescription,
   inputSafetyResult,
   parseAnalysisInput,
   type AsAnalysisRecord,
@@ -51,8 +53,8 @@ function publicRecord(
     status:
       row.status,
 
-    result:
-      row.result,
+    result: row.result,
+    answers: clarificationAnswers(row.input_payload),
 
     error_message:
       row.error_message,
@@ -535,150 +537,25 @@ Deno.serve(
     }
 
 
-    // ==========================================
-// CLARIFICATION
-// ==========================================
-
-if (
-  body.action === 'clarify'
-) {
-  const value =
-    typeof body.value === 'string'
-      ? body.value.trim()
-      : '';
-
-  if (
-    !value
-    || !/^[a-z0-9]+(?:_[a-z0-9]+)*$/
-      .test(value)
-  ) {
-    return json(
-      {
-        error:
-          '추가 확인 답변이 올바르지 않습니다.',
-      },
-      400,
-    );
-  }
-
-  const {
-    data,
-    error,
-  } =
-    await db.rpc(
-      'reopen_as_ai_analysis_for_clarification',
-      {
-        p_id:
-          id,
-
-        p_user_id:
-          user.id,
-
-        p_value:
-          value,
-      },
-    );
-
-  if (error) {
-    if (
-      error.message.includes(
-        'ANALYSIS_NOT_FOUND',
-      )
-    ) {
-      return json(
-        {
-          error:
-            '분석 기록을 찾을 수 없습니다.',
-        },
-        404,
-      );
+    if (body.action === 'clarify') {
+      const question = typeof body.question === 'string' ? body.question.trim() : '';
+      const value = typeof body.value === 'string' ? body.value.trim() : '';
+      const answer = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!question || question.length > 200 || Boolean(value) === Boolean(answer)
+        || answer.length > 120 || value.length > 80 || (value && !/^[a-z0-9]+(?:_[a-z0-9]+)*$/.test(value))) {
+        return json({ error: '추가 확인 답변이 올바르지 않습니다.' }, 400);
+      }
+      const { data, error } = await db.rpc('reopen_as_ai_analysis_for_clarification', {
+        p_id: id, p_user_id: user.id, p_question: question, p_value: value || null, p_text: answer || null,
+      });
+      if (error) {
+        if (error.message.includes('INVALID_CLARIFICATION_OPTION')) return json({ error: '선택지를 다시 확인해 주세요.' }, 400);
+        if (error.message.includes('ANALYSIS_CLARIFICATION_NOT_REQUIRED')) return json({ error: '질문이 변경되었습니다. 결과를 다시 확인해 주세요.' }, 409);
+        if (error.message.includes('ANALYSIS_NOT_FOUND')) return json({ error: '분석 기록을 찾을 수 없습니다.' }, 404);
+        return json(databaseFailure(error.message), 409);
+      }
+      return json({ analysis: publicRecord(data) });
     }
-
-    if (
-      error.message.includes(
-        'INVALID_CLARIFICATION_OPTION',
-      )
-    ) {
-      return json(
-        {
-          error:
-            '선택할 수 없는 답변입니다. 다시 확인해 주세요.',
-        },
-        400,
-      );
-    }
-
-    if (
-      error.message.includes(
-        'ANALYSIS_CLARIFICATION_ALREADY_USED',
-      )
-    ) {
-      return json(
-        {
-          error:
-            '추가 확인은 한 번만 진행할 수 있습니다.',
-        },
-        409,
-      );
-    }
-
-    if (
-      error.message.includes(
-        'ANALYSIS_CLARIFICATION_NOT_REQUIRED',
-      )
-      || error.message.includes(
-        'ANALYSIS_CLARIFICATION_MISSING',
-      )
-    ) {
-      return json(
-        {
-          error:
-            '현재 분석에는 추가 확인이 필요하지 않습니다.',
-        },
-        409,
-      );
-    }
-
-    if (
-      error.message.includes(
-        'ANALYSIS_NOT_COMPLETED',
-      )
-    ) {
-      return json(
-        {
-          error:
-            '기존 분석이 아직 완료되지 않았습니다.',
-        },
-        409,
-      );
-    }
-
-    console.error(
-      'reopen_as_ai_analysis_for_clarification failed',
-      {
-        message:
-          error.message,
-      },
-    );
-
-    return json(
-      {
-        error:
-          '추가 확인 답변을 저장하지 못했습니다.',
-      },
-      500,
-    );
-  }
-
-  return json(
-    {
-      analysis:
-        publicRecord(
-          data,
-        ),
-    },
-  );
-}
 
     // ==========================================
     // PREPARE
@@ -711,6 +588,9 @@ if (
         );
       }
 
+      if (clarificationAnswers(input).length) {
+        return json({ error: '추가 답변은 분석 후에만 등록할 수 있습니다.' }, 400);
+      }
       if (input.home_id) {
         const { data: ownedHome, error: homeError } = await db
           .from('user_homes')
@@ -1115,8 +995,7 @@ if (
 
                       model,
 
-                      description:
-                        input.description,
+                      description: coreDescription(input),
 
                       categories:
                         input.categories,

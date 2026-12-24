@@ -47,6 +47,7 @@ export type AsAnalysisInput = {
    * 최초 분석에서는 null 또는 생략.
    * clarification 버튼 선택 후 재분석할 때 사용.
    */
+  clarification_history?: AsClarificationAnswer[];
   clarification_answer?:
     AsClarificationAnswer | null;
 };
@@ -196,6 +197,7 @@ export type AsAnalysisRecord = {
   id: string; status: 'uploading' | 'processing' | 'completed' | 'failed';
   result: AsAnalysisResult | null; error_message: string | null; created_at: string;
   input_payload?: AsAnalysisInput;
+  answers?: AsClarificationAnswer[];
   linked_request_id?: number | null;
 };
 export const AS_MIME_EXTENSIONS: Record<string, string> = {
@@ -287,98 +289,38 @@ function filterPurchaseSearch(
   });
 }
 
-function parseClarification(
-  value: unknown,
-): AsClarification | null {
-  if (
-    value === null
-    || value === undefined
-  ) {
-    return null;
+function questionKey(value: string) {
+  return value.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]/gu, '');
+}
+
+export function clarificationAnswers(input?: AsAnalysisInput): AsClarificationAnswer[] {
+  return [...(input?.clarification_history ?? []), ...(input?.clarification_answer ? [input.clarification_answer] : [])];
+}
+
+// Market accepts one structured answer. Provide earlier turns as user context.
+export function coreDescription(input: AsAnalysisInput) {
+  return [input.description, ...(input.clarification_history ?? []).map(
+    answer => `추가 질문: ${answer.question}\n사용자 답변: ${answer.label}`,
+  )].filter(Boolean).join('\n');
+}
+
+function parseClarification(value: unknown): AsClarification | null {
+  if (value == null) return null;
+  const data = object(value);
+  const question = text(data.question, 200);
+  if (!questionKey(question) || !Array.isArray(data.options) || data.options.length > 4) {
+    throw new Error('추가 확인 질문이 올바르지 않습니다.');
   }
-
-  const data =
-    object(value);
-
-  const question =
-    text(
-      data.question,
-      200,
-    );
-
-  if (!question) {
-    throw new Error(
-      '추가 확인 질문이 올바르지 않습니다.',
-    );
+  const options: AsClarificationOption[] = [];
+  for (const raw of data.options) {
+    const option = object(raw);
+    const value = text(option.value, 80);
+    const label = text(option.label, 120);
+    if (!/^[a-z0-9]+(?:_[a-z0-9]+)*$/.test(value) || !questionKey(label)) continue;
+    if (options.some(item => item.value === value || questionKey(item.label) === questionKey(label))) continue;
+    options.push({ value, label });
   }
-
-  if (
-    !Array.isArray(data.options)
-    || data.options.length < 2
-    || data.options.length > 4
-  ) {
-    throw new Error(
-      '추가 확인 선택지는 2개 이상 4개 이하이어야 합니다.',
-    );
-  }
-
-  const options =
-    data.options.map(
-      (item): AsClarificationOption => {
-        const option =
-          object(item);
-
-        const optionValue =
-          text(
-            option.value,
-            80,
-          );
-
-        const label =
-          text(
-            option.label,
-            120,
-          );
-
-        if (
-          !optionValue
-          || !label
-        ) {
-          throw new Error(
-            '추가 확인 선택지 형식이 올바르지 않습니다.',
-          );
-        }
-
-        return {
-          value:
-            optionValue,
-
-          label,
-        };
-      },
-    );
-
-  const uniqueValues =
-    new Set(
-      options.map(
-        option =>
-          option.value,
-      ),
-    );
-
-  if (
-    uniqueValues.size
-    !== options.length
-  ) {
-    throw new Error(
-      '추가 확인 선택지 값이 중복되었습니다.',
-    );
-  }
-
-  return {
-    question,
-    options,
-  };
+  return { question, options };
 }
 
 function parseClarificationAnswer(
@@ -497,7 +439,10 @@ if (videoCount > AS_MAX_VIDEOS) {
   throw new Error(
     `영상은 최대 ${AS_MAX_VIDEOS}개까지 가능합니다.`
   );
-}  const hazards = texts(input.hazards, 7, 40).map(item => choice(item, hazardKeys));
+}
+  const history = input.clarification_history ?? [];
+  if (!Array.isArray(history) || history.length > 4) throw new Error('추가 확인 내역이 올바르지 않습니다.');
+  const hazards = texts(input.hazards, 7, 40).map(item => choice(item, hazardKeys));
   const safety = choice(input.safety_answer, ['none', 'unsure', 'hazard']);
   if (safety === 'hazard' && !hazards.length) throw new Error('해당하는 위험 분야를 선택해 주세요.');
   if (safety !== 'hazard' && hazards.length) throw new Error('위험 확인 응답을 다시 선택해 주세요.');
@@ -535,6 +480,11 @@ if (videoCount > AS_MAX_VIDEOS) {
   media:
     specs,
 
+  ...(history.length ? { clarification_history: history.map(item => {
+    const answer = parseClarificationAnswer(item);
+    if (!answer) throw new Error('추가 확인 내역이 올바르지 않습니다.');
+    return answer;
+  }) } : {}),
   clarification_answer:
     parseClarificationAnswer(
       input.clarification_answer,
@@ -550,7 +500,7 @@ export function detectAsHazards(
     [AsHazard, RegExp][] = [
       [
         'electrical',
-        /분전반|배전반|배선|전선|감전|스파크|합선|차단기.{0,8}(내부|탄|연기|불꽃)|콘센트.{0,8}(내부|탄|연기|불꽃|과열)|electrical panel|wiring|sparks?/i,
+        /분전반|배전반|배선|전선|감전|스파크|합선|차단기.{0,8}(내부|탄|연기|불꽃)|콘센트.{0,8}(내부|탄|연기|불꽃|과열|고장|젖|물)|electrical panel|wiring|sparks?/i,
       ],
 
       [
@@ -766,7 +716,7 @@ export function parseModelResult(
       repair_steps:
         texts(
           data.repair_steps,
-          8,
+          10,
           600,
         ),
 
@@ -911,15 +861,12 @@ export function inputSafetyResult(
   input: AsAnalysisInput,
 ): AsAnalysisResult | null {
 
-  const clarificationAnswer =
-    input.clarification_answer?.label
-    ?? '';
-
+  // A broad category can include multiple trades. Only user observations and
+  // explicit hazard selections are evidence of an actual hazard.
   const value = [
-    ...input.categories,
     ...input.symptoms,
     input.description,
-    clarificationAnswer,
+    ...clarificationAnswers(input).map(answer => answer.label),
   ]
     .filter(Boolean)
     .join(' ');
@@ -1057,7 +1004,7 @@ export function applyAsSafetyPolicy(
 
   // 예상 원인이나 설명은 실제 위험 증거로 취급하지 않습니다.
   // 실제 관찰된 내용만 추가 위험 키워드 검사에 사용합니다.
-  const evidence = model.observations.join(' ');
+  const evidence = model.observations.map(item => [model.issue_area, item].join(' ')).join(' ');
 
 
   const clarificationText =
@@ -1087,16 +1034,6 @@ export function applyAsSafetyPolicy(
       ),
     ]),
   ];
-  console.log('AS SAFETY POLICY', {
-  model_action: model.recommended_action,
-  model_hazards: model.hazards,
-  model_risk_level: model.risk_level,
-  detected_hazards: detectAsHazards(evidence),
-  final_hazards: hazards,
-  clarification: model.clarification,
-});
-
-
   /*
    * 위험 징후가 확인되면
    * AI가 만든 절차를 전부 버립니다.
@@ -1136,8 +1073,17 @@ export function applyAsSafetyPolicy(
   }
 
 
-  let action =
-    model.recommended_action;
+  if (/https?:\/\/|분해해\s*[보볼]|분해하[여고]\s*[보볼]|(?:풀어|뜯어)\s*[보볼]|unscrew\b/i.test([questions, model.problem_summary, model.reason].join('\n'))) {
+    throw new Error('안전 기준에 맞는 추가 질문을 받지 못했습니다. 상담으로 확인해 주세요.');
+  }
+
+  const answers = clarificationAnswers(input);
+  const asked = new Set(answers.map(answer => questionKey(answer.question)));
+  const pending = model.clarification;
+  const clarification = pending && !asked.has(questionKey(pending.question))
+    && answers.length < 5 && coreDescription({ ...input, clarification_history: answers }).length <= 2000
+    ? pending : null;
+  let action = model.recommended_action;
 
 
   const safetyQuestionPending =
@@ -1150,7 +1096,8 @@ export function applyAsSafetyPolicy(
 
 
   const safetyUncertain =
-  model.safety_uncertain
+  input.safety_answer !== 'none'
+  || model.safety_uncertain
   || safetyQuestionPending
   || model.risk_level === 'unknown';
 
@@ -1209,8 +1156,7 @@ export function applyAsSafetyPolicy(
    * AI가 만든 절차 내용을 검사합니다.
    */
   const unsupportedLightRepair =
-  input.clarification_answer?.value === 'integrated_light'
-  || input.clarification_answer?.value === 'multiple_power_failure';
+  answers.some(answer => answer.value === 'integrated_light' || answer.value === 'multiple_power_failure');
 
 const replacementWithoutParts =
   model.parts.length === 0
@@ -1264,7 +1210,7 @@ const procedureBlocked =
  */
 if (
   action === 'needs_more_info'
-  && !model.clarification
+  && !clarification
 ) {
   action =
     'expert_required';
@@ -1321,7 +1267,9 @@ if (
   } = model;
 
 
-  const limitations = descriptive.limitations;
+  const limitations = textOnly
+    ? ['사진·영상 없이 작성한 증상만으로 추정했습니다.', ...descriptive.limitations]
+    : descriptive.limitations;
 
 
 
@@ -1445,11 +1393,11 @@ if (
     follow_up_questions:
       action === 'needs_more_info'
         ? []
-        : model.follow_up_questions,
+        : model.follow_up_questions.filter(question => !asked.has(questionKey(question))),
 
       clarification:
         action === 'needs_more_info'
-          ? model.clarification ?? null
+          ? clarification
           : null,
 
     tools,

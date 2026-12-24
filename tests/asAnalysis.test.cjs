@@ -22,10 +22,11 @@ const policy = load('asAnalysis.ts');
 const provider = load('asGemini.ts');
 const input = {
   description: '가벼운 수납장 손잡이가 헐거워요', categories: ['가구/수납'], symptoms: [],
-  safety_answer: 'none', hazards: [], consent_version: policy.AS_CONSENT_VERSION,
+  safety_answer: 'none', hazards: [], consent_version: policy.AS_CONSENT_VERSION, clarification_answer: null,
   media: [{ mime_type: 'image/jpeg', bytes: 1000, duration_seconds: null }],
 };
 const model = {
+  safe_checks: [], professional_checks: [], likely_parts: [], tools: [], parts: [], repair_steps: [], stop_conditions: [],
   issue_area: '수납장 손잡이', problem_summary: '손잡이 고정부가 헐거워진 것으로 보입니다.',
   observations: ['손잡이와 문 사이에 틈이 보입니다.'], possible_causes: ['고정부의 느슨함'],
   hazards: [], safety_uncertain: false, risk_level: 'low', recommended_action: 'self_repair',
@@ -54,14 +55,14 @@ test('rejects missing consent, unknown risk answer, invalid metadata and excess 
     { media: [{ mime_type: 'image/svg+xml', bytes: 10, duration_seconds: null }] },
     { media: [{ ...input.media[0], bytes: -1 }] },
     { media: [{ ...input.media[0], bytes: 11 * 1024 * 1024 }] },
-    { media: [{ mime_type: 'video/mp4', bytes: 10, duration_seconds: 31 }] },
+    { media: [{ mime_type: 'video/mp4', bytes: 10, duration_seconds: 61 }] },
     { media: Array(2).fill({ mime_type: 'video/mp4', bytes: 10, duration_seconds: 10 }) },
   ]) assert.throws(() => policy.parseAnalysisInput({ ...input, ...change }));
 });
-test('text-only questions give preliminary causes but do not expose visual observations or DIY steps', () => {
-  const result = policy.applyAsSafetyPolicy({ ...input, media: [] }, model, [guide]);
-  assert.equal(result.recommended_action, 'needs_more_info');
-  assert.equal(result.diy_possible, null);
+test('text-only questions with missing procedures hide observations and refer to professionals', () => {
+  const result = policy.applyAsSafetyPolicy({ ...input, media: [] }, model, []);
+  assert.equal(result.recommended_action, 'expert_required');
+  assert.equal(result.diy_possible, false);
   assert.equal(result.guide, null);
   assert.deepEqual(result.observations, []);
   assert.deepEqual(result.possible_causes, model.possible_causes);
@@ -79,7 +80,9 @@ test('all seven declared hazards suppress repair steps even if the model says sa
   }
 });
 const faucetInput = { ...input, categories: ['누수/배관'], symptoms: ['물이 새요'], description: '화장실 세면대 수도꼭지에서 물이 샌다', media: [] };
+const card = { question: '어디에서 새나요?', options: [{ value: 'top', label: '위쪽' }, { value: 'bottom', label: '아래쪽' }] };
 const faucetModel = {
+  clarification: card,
   ...model, issue_area: '세면대 수도꼭지', problem_summary: '수도꼭지에서 물이 샌다고 설명했습니다.',
   observations: [], possible_causes: ['수전 부품의 마모 가능성'], recommended_action: 'needs_more_info',
   risk_level: 'unknown', safety_uncertain: true, reason: '누수 위치와 정도를 추가로 확인해야 합니다.', guide_key: null,
@@ -103,7 +106,8 @@ test('unanswered safety questions do not turn an ordinary faucet question into a
       assert.equal(result.risk_level, 'unknown');
       assert.deepEqual(result.hazards, []);
       assert.deepEqual(result.possible_causes, faucetModel.possible_causes);
-      assert.deepEqual(result.follow_up_questions, [question]);
+      assert.deepEqual(result.clarification, card);
+      assert.deepEqual(result.follow_up_questions, []);
       assert.equal(result.diy_possible, null);
       assert.equal(result.expert_required, null);
       assert.equal(result.guide, null);
@@ -111,7 +115,7 @@ test('unanswered safety questions do not turn an ordinary faucet question into a
   }
 });
 test('safety questions still withhold a reviewed DIY guide even when the model incorrectly claims safety', () => {
-  const result = policy.applyAsSafetyPolicy(input, { ...model, follow_up_questions: ['주변 콘센트에 물이 닿았나요?'] }, [guide]);
+  const result = policy.applyAsSafetyPolicy(input, { ...model, clarification: card, follow_up_questions: ['주변 콘센트에 물이 닿았나요?'] }, [guide]);
   assert.equal(result.recommended_action, 'needs_more_info');
   assert.equal(result.safety_uncertain, true);
   assert.equal(result.risk_level, 'unknown');
@@ -136,7 +140,7 @@ test('reported model hazards and high-risk findings take precedence over unanswe
   for (const change of [
     { hazards: ['electrical'] }, { risk_level: 'high' },
     { observations: ['콘센트 주변이 젖은 흔적이 보입니다.'] },
-    { possible_causes: ['벽 내부 배관 누수 가능성'] },
+    { observations: ['벽 내부 배관 누수 흔적'] },
     { issue_area: '천장', observations: ['누수 흔적이 보입니다.'] },
   ]) {
     const result = policy.applyAsSafetyPolicy({ ...faucetInput, media: input.media }, { ...faucetModel, ...change, follow_up_questions: ['주변 콘센트에 물이 닿았나요?'] }, []);
@@ -176,7 +180,7 @@ test('hazards recognized in actual media override a safe written description', (
 });
 test('uncertain user answer, missing risk evidence, or unknown risk never enables DIY', () => {
   for (const [userInput, raw] of [[{ ...input, safety_answer: 'unsure' }, model], [input, { ...model, safety_uncertain: true }], [input, { ...model, risk_level: 'unknown' }]]) {
-    const result = policy.applyAsSafetyPolicy(userInput, raw, [guide]);
+    const result = policy.applyAsSafetyPolicy(userInput, { ...raw, clarification: card }, [guide]);
     assert.equal(result.recommended_action, 'needs_more_info');
     assert.equal(result.diy_possible, null);
     assert.equal(result.guide, null);
@@ -190,9 +194,9 @@ test('published, reviewed, matching guide is required; model-supplied procedures
   assert.equal('steps' in result, false);
   for (const guides of [[], [{ ...guide, status: 'draft' }], [{ ...guide, reviewed_by: null }], [{ ...guide, key: 'furniture_felt_pad' }]]) {
     const rejected = policy.applyAsSafetyPolicy(input, model, guides);
-    assert.equal(rejected.recommended_action, 'needs_more_info');
+    assert.equal(rejected.recommended_action, 'expert_required');
     assert.equal(rejected.guide, null);
-    assert.equal(rejected.guide_pending_review, true);
+    assert.equal(rejected.diy_possible, false);
   }
 });
 test('complex work and medium-risk work do not expose repair steps', () => {
@@ -448,8 +452,19 @@ test('server checks provider-reported duration instead of trusting the client', 
   let created = false;
   const fakeFetch = async (url) => url.endsWith('/upload/v1beta/files')
     ? new Response('', { headers: { 'x-goog-upload-url': 'https://generativelanguage.googleapis.com/upload/resume' } })
-    : Response.json({ file: { name: 'files/abc', uri: 'https://generativelanguage.googleapis.com/v1beta/files/abc', state: 'ACTIVE', videoMetadata: { videoDuration: '31s' } } });
+    : Response.json({ file: { name: 'files/abc', uri: 'https://generativelanguage.googleapis.com/v1beta/files/abc', state: 'ACTIVE', videoMetadata: { videoDuration: '61s' } } });
   const client = new provider.AsGemini('test-key', 'test-model', new AbortController().signal, fakeFetch);
-  await assert.rejects(client.upload(new Blob(['video']), 'video/mp4', async () => { created = true; }), /30초/);
+  await assert.rejects(client.upload(new Blob(['video']), 'video/mp4', async () => { created = true; }), /영상 길이/);
   assert.equal(created, true, 'failed video must still be tracked for deletion');
+});
+
+test('same questions and duplicate options are suppressed across Core rounds', () => {
+  const clarification = { ...card, options: [...card.options, { value: 'upper', label: '위 쪽!' }, card.options[0]] };
+  const result = policy.applyAsSafetyPolicy(faucetInput, { ...faucetModel, clarification }, []);
+  assert.deepEqual(result.clarification, card);
+  const history = [{ question: '어디에서 새나요', ...card.options[0] }];
+  const answered = { ...faucetInput, clarification_history: history, clarification_answer: { question: '언제?', value: 'free_text', label: '어제' } };
+  assert.match(policy.coreDescription(answered), /위쪽/);
+  assert.equal(policy.applyAsSafetyPolicy(answered, faucetModel, []).recommended_action, 'expert_required');
+  assert.equal(policy.inputSafetyResult({ ...answered, clarification_history: [{ ...history[0], label: '가스 냄새' }] }).recommended_action, 'emergency');
 });
