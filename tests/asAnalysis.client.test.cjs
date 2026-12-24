@@ -63,3 +63,37 @@ test('error payloads returned without an HTTP error still preserve their code', 
   const client = harness(async () => ({ data: { code: 'ANALYSIS_RETRY_LIMIT', error: '새 분석이 필요합니다.' }, error: null }));
   await assert.rejects(client.getAnalysisStatus('test-id'), error => error.needsNewAnalysis && error.code === 'ANALYSIS_RETRY_LIMIT');
 });
+
+test('selection and typed reply advance the same analysis without re-uploading media', async () => {
+  let current = { id: 'existing', status: 'completed', result: { recommended_action: 'needs_more_info', clarification: { question: '범위?' } } };
+  const requests = [];
+  const client = harness(async (_, { body }) => {
+    requests.push(body);
+    assert.equal(body.id, current.id);
+    if (body.action === 'clarify') current = { ...current, status: 'uploading', result: null };
+    if (body.action === 'analyze') current = { ...current, status: 'completed', result: requests.length === 3
+      ? { recommended_action: 'needs_more_info', clarification: { question: '시점?' } }
+      : { recommended_action: 'expert_required' } };
+    return { data: { analysis: current } };
+  });
+  const answer = (question, reply) => client.clarifyAsAnalysis({ id: current.id, question, reply, onProgress() {}, onAccepted() {} });
+  assert.equal((await answer('범위?', { value: 'one' })).result.clarification.question, '시점?');
+  assert.equal((await answer('시점?', { text: ' 어제 ' })).result.recommended_action, 'expert_required');
+  assert.equal(requests[1].value, 'one');
+  assert.equal(requests[4].text, '어제');
+  await answer('시점?', { text: '어제' });
+  assert.deepEqual(requests.map(body => body.action), ['status', 'clarify', 'analyze', 'status', 'clarify', 'analyze', 'status']);
+  await assert.rejects(answer('시점?', { text: '   ' }));
+  await assert.rejects(answer('시점?', { text: '가'.repeat(121) }));
+});
+
+test('a delayed retry never answers the next question with the previous option', async () => {
+  const client = harness(async (_, { body }) => {
+    assert.equal(body.action, 'status');
+    return { data: { analysis: { id: 'id', status: 'completed', result: {
+      recommended_action: 'needs_more_info', clarification: { question: '시점?' },
+    } } } };
+  });
+  const current = await client.clarifyAsAnalysis({ id: 'id', question: '범위?', reply: { value: 'one' }, onProgress() {}, onAccepted() {} });
+  assert.equal(current.result.clarification.question, '시점?');
+});

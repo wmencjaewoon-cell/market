@@ -176,6 +176,7 @@ const maxAttachments =
   const showContact = !stagedAs || inquiryStep === 'consult';
   const [analysisSelection, setAnalysisSelection] = useState<{ id: string; fingerprint: string } | null>(null);
   const analysisFingerprint = JSON.stringify([selectedHomeId, selectedCategories, selectedSymptoms, description, mediaAssets.map(asset => [asset.uri, asset.fileSize, asset.duration])]);
+  useEffect(() => { setAnalysisSelection(null); }, [analysisFingerprint]);
   const linkedAnalysisId = stagedAs && !skipAI && analysisSelection?.fingerprint === analysisFingerprint ? analysisSelection.id : null;
   const selectAnalysis = useCallback((id: string | null) => {
     setAnalysisSelection(id ? { id, fingerprint: analysisFingerprint } : null);
@@ -937,7 +938,16 @@ const maxAttachments =
         assets={mediaAssets} description={description} categories={selectedCategories} symptoms={selectedSymptoms}
         step={inquiryStep} skipAI={skipAI} disabled={pickingMedia}
         onBusy={setAnalysisBusy} onResult={selectAnalysis}
-        onAnswered={() => changeStep('answer')} onConsult={openConsultation}
+        onAnswered={() => {
+          changeStep('answer');
+          scrollRef.current?.scrollTo({ y: 0, animated: false });
+        }} onConsult={openConsultation}
+        onRestart={() => {
+          setAnalysisSelection(null); setDescription(''); setSelectedSymptoms([]); setMediaAssets([]);
+          setSelectedCategories([requestedCategory]); setPreviewIndex(0); setConsultFrom('question');
+          setSelectedStoreId(null); setSelectedStaffUserId(null); setDesiredDate(''); setTitle('');
+          changeStep('question');
+        }}
       /> : null}
 
       {stagedAs && inquiryStep === 'question' && skipAI ? <TouchableOpacity style={styles.submitBtn} accessibilityRole="button" accessibilityLabel="상담 정보 입력하기" disabled={pickingMedia} onPress={openConsultation}>
