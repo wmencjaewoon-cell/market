@@ -88,10 +88,12 @@ export default function NearbyAsPlaces({
   analysisId,
   homeId,
   result,
+  onSelectService,
 }: {
   analysisId?: string;
   homeId: string | null | undefined;
   result: AnalysisResult;
+  onSelectService?: (store: { id: string; name: string }) => void;
 }) {
   const theme = useAppTheme();
   const {
@@ -265,10 +267,17 @@ export default function NearbyAsPlaces({
               <Text style={styles.buttonText}>전화</Text>
             </TouchableOpacity>
           ) : null}
+          {onSelectService && place.kind === 'service' && place.internal && place.verified && place.accepts_inquiries && place.id ? (
+            <TouchableOpacity style={styles.button} accessibilityRole="button"
+              onPress={() => onSelectService({ id: place.id!, name: place.name })}>
+              <Ionicons name="chatbubble-outline" size={17} color={theme.primary} />
+              <Text style={[styles.buttonText, { color: theme.primary }]}>이 업체로 A/S 문의</Text>
+            </TouchableOpacity>
+          ) : null}
           {place.internal && place.id ? (
             <TouchableOpacity style={styles.button} onPress={() => router.push(`/store/${place.id}` as any)}>
-              <Ionicons name={place.accepts_inquiries ? 'chatbubble-outline' : 'storefront-outline'} size={17} color={theme.text} />
-              <Text style={styles.buttonText}>{place.accepts_inquiries ? '앱 문의' : '가게 보기'}</Text>
+              <Ionicons name="storefront-outline" size={17} color={theme.text} />
+              <Text style={styles.buttonText}>가게 보기</Text>
             </TouchableOpacity>
           ) : place.place_url ? (
             <TouchableOpacity style={styles.button} onPress={() => void Linking.openURL(place.place_url!)}>
@@ -300,7 +309,7 @@ export default function NearbyAsPlaces({
 
       {shouldShowServices ? (
         <View style={styles.section}>
-          <Text style={styles.heading}>전문가가 필요하다면</Text>
+          <Text style={styles.heading}>주변 수리 업체</Text>
           <Text style={styles.help}>
             {isSelfRepair
               ? '직접 수리가 어렵다면 관련 수리 업체에 문의할 수 있어요.'

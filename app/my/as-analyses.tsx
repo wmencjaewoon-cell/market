@@ -6,7 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AsAnalysisResult from '../../components/AsAnalysisResult';
 import { useAuth } from '../../contexts/AuthContext';
 import { useAppTheme } from '../../hooks/use-app-theme';
-import { AS_RESULT_LABELS, type AsAnalysisRecord } from '../../lib/asAnalysis';
+import { reportLabel, type AsAnalysisRecord } from '../../lib/asAnalysis';
 import { SHOW_AS_AI_ANALYSIS } from '../../lib/appMode';
 import { supabase } from '../../lib/supabase';
 import { fetchUserHomes } from '../../lib/userHomes';
@@ -73,7 +73,7 @@ export default function MyAsAnalysesScreen() {
           {item.input_payload?.home_id ? <Text style={styles.text}>장소: {homeNames[item.input_payload.home_id] || '삭제된 집'}</Text> : <Text style={styles.text}>장소: 선택 안 함</Text>}
           {item.input_payload?.description ? <Text style={styles.text} numberOfLines={2}>증상: {item.input_payload.description}</Text> : null}
           <Text style={styles.text}>첨부: {item.input_payload?.media?.length ? `사진·영상 ${item.input_payload.media.length}개` : '없음'} · 상담 연결: {item.linked_request_id ? '연결됨' : '연결 안 됨'}</Text>
-          <Text style={styles.text}>{item.result ? AS_RESULT_LABELS[item.result.recommended_action] : item.status === 'processing' ? '아직 결과가 저장되지 않았습니다. 잠시 후 새로고침해 주세요.' : '완료된 결과가 없습니다. 작성 중인 문의가 남아 있으면 해당 화면에서 재시도할 수 있습니다.'}</Text>
+          <Text style={styles.text}>{item.result ? reportLabel(item.result) : item.status === 'processing' ? '아직 결과가 저장되지 않았습니다. 잠시 후 새로고침해 주세요.' : '완료된 결과가 없습니다. 작성 중인 문의가 남아 있으면 해당 화면에서 재시도할 수 있습니다.'}</Text>
         </View>
         <Ionicons name={expanded === item.id ? 'chevron-up' : 'chevron-down'} size={20} color={theme.text} />
       </TouchableOpacity>

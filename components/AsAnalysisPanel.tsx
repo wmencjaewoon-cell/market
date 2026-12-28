@@ -28,7 +28,7 @@ export default function AsAnalysisPanel({ homeId, assets, description, categorie
   homeId?: string | null;
   assets: ImagePickerAsset[]; description: string; categories: string[]; symptoms: string[];
   step: 'question' | 'answer' | 'consult'; skipAI: boolean; disabled: boolean;
-  onBusy: (busy: boolean) => void; onResult: (id: string | null) => void; onAnswered: () => void; onConsult: () => void; onRestart: () => void;
+  onBusy: (busy: boolean) => void; onResult: (id: string | null) => void; onAnswered: () => void; onConsult: (store?: { id: string; name: string }) => void; onRestart: () => void;
 }) {
   const { user } = useAuth();
   const theme = useAppTheme();
@@ -110,7 +110,7 @@ export default function AsAnalysisPanel({ homeId, assets, description, categorie
   const polling = useRef<AbortController | null>(null);
   const safetyPreview = inputSafetyResult({ description, categories, symptoms, safety_answer: safety ?? 'unsure', hazards, media: [], consent_version: AS_CONSENT_VERSION });
   const actionLabel = busy ? progress || '답변 준비 중...' : notice ? '결과 다시 확인' : needsNewAnalysis ? '새 분석으로 질문하기' : error ? '다시 질문하기' : '질문하기';
-  const clarification = record?.result?.recommended_action === 'needs_more_info'
+  const clarification = !policyAnswer && record?.result?.recommended_action === 'needs_more_info'
     ? record.result.clarification ?? null : null;
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; polling.current?.abort(); onBusy(false); }; }, [onBusy]);
 
@@ -124,9 +124,9 @@ export default function AsAnalysisPanel({ homeId, assets, description, categorie
   const display = (next: AsAnalysisRecord) => {
     if (!mounted.current) return;
     if (!next.result || next.status !== 'completed') throw new Error(next.error_message || '분석 결과를 확인하지 못했습니다.');
-    setRecord(next);
+    setPolicyAnswer(null); setRecord(next);
     setPending(null); setDraft('');
-    onResult(next.result.recommended_action === 'needs_more_info' ? null : next.id);
+    onResult(next.result.recommended_action === 'needs_more_info' && next.result.clarification ? null : next.id);
     onAnswered();
   };
 
@@ -191,8 +191,9 @@ export default function AsAnalysisPanel({ homeId, assets, description, categorie
       const warning = inputSafetyResult({ description: reply.text, categories: [], symptoms: [], safety_answer: 'none',
         hazards: [], media: [], consent_version: AS_CONSENT_VERSION });
       if (warning) {
-        invalidate(); setPolicyAnswer(warning); onAnswered();
-        return;
+        // Show the warning immediately, even offline. The server also checks
+        // stored answers before signing media or dispatching the Core job.
+        setPolicyAnswer(warning); onResult(null); onAnswered();
       }
     }
     locked.current = true;
@@ -288,11 +289,12 @@ export default function AsAnalysisPanel({ homeId, assets, description, categorie
           {pending && !busy && !needsNewAnalysis ? <TouchableOpacity style={styles.button} accessibilityRole="button"
             onPress={() => void answerClarification(pending)}><Text style={styles.buttonText}>결과 다시 확인</Text></TouchableOpacity> : null}
         </View> : <>
-          <AsAnalysisResult result={(record?.result ?? policyAnswer)!} analysisId={record?.id} />
-          {record?.result || (user && policyAnswer?.recommended_action === 'expert_required')
-            ? <NearbyAsPlaces analysisId={record?.id} homeId={homeId} result={(record?.result ?? policyAnswer)!} /> : null}
+          <AsAnalysisResult result={(policyAnswer ?? record?.result)!} analysisId={policyAnswer ? undefined : record?.id} />
+          {policyAnswer && error ? <Text style={styles.error} accessibilityRole="alert">{error}</Text> : null}
+          {(!policyAnswer && record?.result) || (user && policyAnswer?.recommended_action === 'expert_required')
+            ? <NearbyAsPlaces onSelectService={busy || disabled ? undefined : onConsult} analysisId={policyAnswer ? undefined : record?.id} homeId={homeId} result={(policyAnswer ?? record?.result)!} /> : null}
         </>}
-        <TouchableOpacity style={styles.button} disabled={busy || disabled} accessibilityRole="button" onPress={onConsult}>
+        <TouchableOpacity style={styles.button} disabled={busy || disabled} accessibilityRole="button" onPress={() => onConsult()}>
           <Ionicons name="chatbubble-outline" size={19} color={theme.primaryText} />
           <Text style={styles.buttonText}>{clarification ? '답변 없이 문의하기' : '문의하기'}</Text>
         </TouchableOpacity>

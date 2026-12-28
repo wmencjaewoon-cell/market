@@ -178,10 +178,13 @@ const maxAttachments =
   const analysisFingerprint = JSON.stringify([selectedHomeId, selectedCategories, selectedSymptoms, description, mediaAssets.map(asset => [asset.uri, asset.fileSize, asset.duration])]);
   useEffect(() => {
     setAnalysisSelection(null);
+    if (stagedAs) {
+      setSelectedStoreId(null); setSelectedStaffUserId(null); setNearbyStore(null);
+    }
     // A home change can also arrive from a focus refresh while a report is open.
     setInquiryStep(current => current === 'answer' ? 'question' : current);
     setConsultFrom('question');
-  }, [analysisFingerprint]);
+  }, [analysisFingerprint, stagedAs]);
   const linkedAnalysisId = stagedAs && !skipAI && analysisSelection?.fingerprint === analysisFingerprint ? analysisSelection.id : null;
   const selectAnalysis = useCallback((id: string | null) => {
     setAnalysisSelection(id ? { id, fingerprint: analysisFingerprint } : null);
@@ -195,6 +198,7 @@ const maxAttachments =
   const [stores, setStores] = useState<any[]>([]);
   const [staffMembers, setStaffMembers] = useState<any[]>([]);
   const [selectedStoreCategory, setSelectedStoreCategory] = useState('전체');
+  const [nearbyStore, setNearbyStore] = useState<{ id: string; name: string } | null>(null);
   const [selectedStoreId, setSelectedStoreId] = useState<string | null>(null);
   const [selectedStaffUserId, setSelectedStaffUserId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -238,11 +242,17 @@ const maxAttachments =
     setMessage('');
     setInquiryStep(step);
   }, []);
-  const openConsultation = () => {
+  const openConsultation = (store?: { id: string; name: string }) => {
     if (analysisBusy || pickingMedia || submitting || createdRequestId) return;
     if (!description.trim() && !selectedSymptoms.length) {
       setMessage('증상을 선택하거나 간단히 입력해 주세요.');
       return;
+    }
+    if (store) {
+      setNearbyStore(store);
+      setSelectedStoreId(store.id);
+      setSelectedStaffUserId(null);
+      setStoreSelectionOpen(false);
     }
     setConsultFrom(inquiryStep === 'answer' ? 'answer' : 'question');
     changeStep('consult');
@@ -948,6 +958,8 @@ const maxAttachments =
           scrollRef.current?.scrollTo({ y: 0, animated: false });
         }} onConsult={openConsultation}
         onRestart={() => {
+          setApplicantName(''); setApplicantPhone(''); setStoreSelectionOpen(false);
+          setSelectedStoreCategory('전체'); setSkipAI(false); setNearbyStore(null);
           setAnalysisSelection(null); setDescription(''); setSelectedSymptoms([]); setMediaAssets([]);
           setSelectedCategories([requestedCategory]); setPreviewIndex(0); setConsultFrom('question');
           setSelectedStoreId(null); setSelectedStaffUserId(null); setDesiredDate(''); setTitle('');
@@ -955,7 +967,7 @@ const maxAttachments =
         }}
       /> : null}
 
-      {stagedAs && inquiryStep === 'question' && skipAI ? <TouchableOpacity style={styles.submitBtn} accessibilityRole="button" accessibilityLabel="상담 정보 입력하기" disabled={pickingMedia} onPress={openConsultation}>
+      {stagedAs && inquiryStep === 'question' && skipAI ? <TouchableOpacity style={styles.submitBtn} accessibilityRole="button" accessibilityLabel="상담 정보 입력하기" disabled={pickingMedia} onPress={() => openConsultation()}>
         <Ionicons name="arrow-forward" size={20} color="#fff" /><Text style={styles.submitText}>상담 정보 입력하기</Text>
       </TouchableOpacity> : null}
 
@@ -1152,7 +1164,7 @@ const maxAttachments =
         >
           <View style={{ flex: 1, gap: 5 }}>
             <Text style={styles.sectionTitle}>상담 받을 가게 (선택)</Text>
-            <Text style={styles.storeSelectHelp}>{selectedStoreId ? stores.find((store) => store.id === selectedStoreId)?.display_name || '가게 선택됨' : '가게를 모르면 관리자가 연결해 드려요'}</Text>
+            <Text style={styles.storeSelectHelp}>{selectedStoreId ? stores.find((store) => store.id === selectedStoreId)?.display_name || (nearbyStore?.id === selectedStoreId ? nearbyStore.name : '가게 선택됨') : '가게를 모르면 관리자가 연결해 드려요'}</Text>
           </View>
           <Ionicons name={storeSelectionOpen ? 'chevron-up' : 'chevron-down'} size={22} color={theme.text} />
         </TouchableOpacity>
