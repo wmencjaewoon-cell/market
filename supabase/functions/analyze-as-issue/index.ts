@@ -1,5 +1,9 @@
-import { parseResources, resourceItems } from '../_shared/asResources.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.4';
+import {
+  parseResources,
+  resourceItems,
+  stepPhoto,
+} from '../_shared/asResources.ts';
 
 import {
   AS_MEDIA_BUCKET,
@@ -546,8 +550,27 @@ Deno.serve(
       const { data: analysis, error } = await db.from('as_ai_analyses').select('result,input_payload')
         .eq('id', id).eq('user_id', user.id).eq('status', 'completed').maybeSingle();
       const result = analysis?.result;
-      if (error || !result || analysis.input_payload?.safety_answer !== 'none'
-        || !resourceItems(result, kind).includes(item)) {
+
+      const stepQuery =
+        !!result &&
+        kind === 'images' &&
+        !!item &&
+        Array.isArray(result.repair_steps) &&
+        result.repair_steps.some(
+          (s: unknown) =>
+            typeof s === 'string' &&
+            stepPhoto(result, s) === item
+        );
+
+      if (
+        error ||
+        !result ||
+        analysis.input_payload?.safety_answer !== 'none' ||
+        (
+          !stepQuery &&
+          !resourceItems(result, kind).includes(item)
+        )
+      ) {
         return json({ error: '본인 분석에 포함된 물품만 검색할 수 있습니다.' }, 403);
       }
       if (result.procedure_source === 'guide') {
@@ -570,7 +593,21 @@ Deno.serve(
         if (!response.ok) throw new Error();
         const data = await response.json();
         if (!['success', 'partial', 'no_results'].includes(data.status)) throw new Error();
-        return json({ resources: parseResources(kind, data) });
+        let links = parseResources(kind, data);
+
+        if (stepQuery) {
+          const compact = (s: string) =>
+            s.replace(/\s/g, '').toLowerCase();
+
+          links = links.filter(link =>
+            item.split(/\s+/).every(
+              word =>
+                compact(link.title).includes(compact(word))
+            )
+          ).slice(0, 1);
+        }
+
+        return json({ resources: links });
       } catch {
         return json({ error: '검색 서버에 연결하지 못했습니다.' }, 502);
       }

@@ -5,6 +5,8 @@ import { useAppTheme } from '../hooks/use-app-theme';
 import { AS_HAZARDS, reportLabel, reportStatus, type AsAnalysisResult as AnalysisResult } from '../lib/asAnalysis';
 import { supabase } from '../lib/supabase';
 import AsRepairResources from './AsRepairResources';
+import AutoRepairSteps from './AutoRepairSteps';
+
 
 const riskLabels = { low: '낮음', medium: '보통', high: '높음', unknown: '확인 필요' };
 // Core's market callback omits the Web trace. Use the common action-to-difficulty mapping.
@@ -31,7 +33,15 @@ export default function AsAnalysisResult({ result, analysisId }: { result: Analy
   const steps = showManual ? result.repair_steps : [];
   const conditions = /^작업 가능 조건 확인\s*[:：]/.test(steps[0] ?? '') ? steps[0].replace(/^작업 가능 조건 확인\s*[:：]\s*/, '') : '';
   const instructions = conditions ? steps.slice(1) : steps;
-  const hasVerification = instructions.length > 1 && (conditions || /확인|검사|점검|검증|테스트/.test(instructions[instructions.length - 1]));
+  const lastTitle = (
+    instructions[instructions.length - 1] ?? ''
+  )
+    .split(/[:：\n]/, 1)[0]
+    .trim();
+
+  const hasVerification =
+    instructions.length > 1 &&
+    /(?:확인|검사|점검|검증|테스트)$/.test(lastTitle);
   const facts = [
     ['위험도', riskLabels[result.risk_level] ?? '확인 필요'],
     ['예상 난이도', difficultyText],
@@ -82,18 +92,60 @@ export default function AsAnalysisResult({ result, analysisId }: { result: Analy
       <View style={styles.section}>
         <Text style={styles.label}>{title}</Text>
         {rows.map((item, index) => {
-          const step = numbered && /^([^:：\n]{1,45})[:：]\s+(.+)$/s.exec(item);
-          return <View key={index} style={styles.row}>
-            <Text style={styles.bullet}>{numbered ? String(index + 1) + '.' : '•'}</Text>
-            {step ? <View style={styles.step}>
-              <Text style={styles.label} selectable>{step[1]}</Text>
-              <Text style={styles.body} selectable>{step[2]}</Text>
-            </View> : <Text style={styles.text} selectable>{item}</Text>}
-          </View>;
+const step =
+  numbered &&
+  /^([^:：\n]{1,45})[:：]\s+(.+)$/s.exec(item);
+
+return (
+  <View key={index} style={styles.row}>
+    <Text style={styles.bullet}>
+      {numbered ? String(index + 1) + '.' : '•'}
+    </Text>
+
+    <View style={styles.step}>
+      {step ? (
+        <>
+          <Text style={styles.label} selectable>
+            {step[1]}
+          </Text>
+
+          <Text style={styles.body} selectable>
+            {step[2]}
+          </Text>
+        </>
+      ) : (
+        <Text style={styles.body} selectable>
+          {item}
+        </Text>
+      )}
+
+
+    </View>
+  </View>
+);
         })}
       </View>
     );
   };
+  const supply = (name: string) => {
+  const source = showGuide
+    ? result.guide?.steps ?? []
+    : hasVerification
+      ? instructions.slice(0, -1)
+      : instructions;
+
+  const refs = source.flatMap(
+    (s, i) =>
+      key(s).includes(key(name))
+        ? [i + 1]
+        : []
+  );
+
+  return refs.length
+    ? name + ' · ' + refs.join(', ') + '단계'
+    : name;
+};
+
   const showSummary = !seen.has(key(result.problem_summary));
   if (showSummary) seen.add(key(result.problem_summary));
   return (
@@ -147,18 +199,49 @@ export default function AsAnalysisResult({ result, analysisId }: { result: Analy
       {showGuide && result.guide ? <>
         <Text style={styles.label}>{result.guide.title}</Text>
         <Text style={styles.body}>{result.guide.applicability}</Text>
-        {list('공구 및 준비물', result.guide.tools)}
-        {list('교체 제품·부품·자재', result.parts)}
-        {list('셀프 수리 방법', result.guide.steps, true)}
+        {list('공구 및 준비물', result.guide.tools.map(supply))}
+        {list('부품·자재', result.parts?.map(supply))}
+        <AutoRepairSteps
+          analysisId={analysisId}
+          result={result}
+          steps={result.guide.steps}
+        />
         {list('주의사항', result.guide.warnings)}
         {list('작업을 중단해야 하는 경우', result.guide.stop_conditions)}
       </> : null}
       {showManual ? <>
         {conditions ? list('작업 전 확인', [conditions]) : null}
-        {list('공구 및 준비물', result.tools)}
-        {list('교체 제품·부품·자재', result.parts)}
+        {result.tools?.length ? (
+          list(
+            '공구 및 준비물',
+            result.tools.map(supply),
+          )
+        ) : (
+          <Text style={styles.muted}>
+            공구 · 필요한 공구가 확인되지 않았어요.
+          </Text>
+        )}
+
+        {result.parts?.length ? (
+          list(
+            '부품·자재',
+            result.parts.map(supply),
+          )
+        ) : (
+          <Text style={styles.muted}>
+            부품 · 새로 구매할 품목이 확인되지 않았어요.
+          </Text>
+        )}
         {list('주의사항 · 작업을 중단해야 하는 경우', result.stop_conditions)}
-        {list('셀프 수리 방법', hasVerification ? instructions.slice(0, -1) : instructions, true)}
+        <AutoRepairSteps
+          analysisId={analysisId}
+          result={result}
+          steps={
+            hasVerification
+              ? instructions.slice(0, -1)
+              : instructions
+          }
+        />
         {hasVerification ? list('완료 확인', instructions.slice(-1).map(item => item.replace(/^완료 확인\s*[:：]\s*/, ''))) : null}
       </> : null}
       {canRepair && !hasVerification

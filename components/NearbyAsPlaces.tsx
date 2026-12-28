@@ -301,7 +301,7 @@ export default function NearbyAsPlaces({
               ? '필요한 물품을 판매할 가능성이 있는 가까운 매장을 안내합니다.'
               : '교체 필요 여부와 호환 규격을 전문가에게 확인한 후 구매해 주세요.'}
           </Text>
-          {supplies.length ? supplies.map(renderPlace) : (
+          {supplies.length ? supplies.map(renderPlace) : error ? null : (
             <Text style={styles.help}>가까운 판매점을 찾지 못했습니다.</Text>
           )}
         </View>
@@ -315,7 +315,7 @@ export default function NearbyAsPlaces({
               ? '직접 수리가 어렵다면 관련 수리 업체에 문의할 수 있어요.'
               : '현재 증상과 관련된 수리 업체에 실제 작업 가능 여부를 문의해 주세요.'}
           </Text>
-          {services.length ? services.map(renderPlace) : (
+          {services.length ? services.map(renderPlace) : error ? null : (
             <Text style={styles.help}>가까운 수리 업체를 찾지 못했습니다.</Text>
           )}
         </View>

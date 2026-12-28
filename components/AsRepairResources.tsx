@@ -7,12 +7,11 @@ import { resourceItems, type AsResource, type AsResourceKind } from '../supabase
 
 export default function AsRepairResources({ analysisId, result }: { analysisId: string; result: AsAnalysisResult }) {
   return <View style={{ gap: 12 }}>
-    <ResourceSection analysisId={analysisId} kind="images" items={resourceItems(result, 'images')} />
     <ResourceSection analysisId={analysisId} kind="products" items={resourceItems(result, 'products')} />
   </View>;
 }
 
-function ResourceSection({ analysisId, kind, items }: { analysisId: string; kind: AsResourceKind; items: string[] }) {
+export function ResourceSection({ analysisId, kind, items }: { analysisId: string; kind: AsResourceKind; items: string[] }) {
   const theme = useAppTheme();
   const request = useRef<AbortController | null>(null);
   const [selection, setSelection] = useState('');
@@ -56,7 +55,8 @@ function ResourceSection({ analysisId, kind, items }: { analysisId: string; kind
       : links.map(link => <TouchableOpacity key={link.url} accessibilityRole="link"
         onPress={() => void Linking.openURL(link.url).catch(() => setError('출처를 열 수 없어요.'))}
         style={{ flexDirection: 'row', minHeight: 44, alignItems: 'center', gap: 10 }}>
-        {link.image ? <Image source={{ uri: link.image }} style={{ width: 92, height: 76, borderRadius: 6 }} resizeMode="contain" /> : null}
+        {link.image ? <Image source={{ uri: link.image }} style={{ width: kind === 'images' ? '48%' : 92,
+height: kind === 'images' ? 138 : 76, borderRadius: 6 }} resizeMode="contain" /> : null}
         <Text style={{ flex: 1, color: theme.primary, lineHeight: 21, textDecorationLine: 'underline' }}>{link.title}</Text>
       </TouchableOpacity>) : null}
   </View>;

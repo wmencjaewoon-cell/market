@@ -646,6 +646,8 @@ Deno.serve(async req => {
   };
   await searchExternal(plan);
   if (!candidates.some(candidate => candidate.place.kind === 'service')
+    && result.safety_uncertain === false
+    && analysis.input_payload?.safety_answer === 'none'
     && !stringItems(result.hazards).length && !stringItems(analysis.input_payload?.hazards).length) {
     // Retry at most two shorter trade queries. Never broaden a safety referral.
     const tried = new Set(plan.map(entry => compact(entry.query)));
@@ -654,10 +656,24 @@ Deno.serve(async req => {
       if (entry.kind !== 'service') continue;
       const subjects = serviceSubjects(entry.query);
       if (subjects.length < 2) continue;
-      const query = subjects[0] + ' 수리';
-      if (tried.has(compact(query))) continue;
-      tried.add(compact(query));
-      shorter.push({ kind: 'service', query, items: [] });
+      for (const subject of [
+        subjects[0],
+        subjects[subjects.length - 1],
+      ]) {
+        const query = subject + ' 수리';
+
+        if (tried.has(compact(query))) continue;
+
+        tried.add(compact(query));
+
+        shorter.push({
+          kind: 'service',
+          query,
+          items: [],
+        });
+
+        if (shorter.length === 2) break;
+      }
       if (shorter.length === 2) break;
     }
     if (shorter.length) await searchExternal(shorter);

@@ -21,6 +21,26 @@ export function resourceItems(result: AsAnalysisResult, kind: AsResourceKind): s
   return [...unique.values()];
 }
 
+export function stepPhoto(
+  result: AsAnalysisResult,
+  step: string,
+) {
+  const area = result.issue_area;
+
+  if (
+    !resourceItems(result, 'images').includes(area) ||
+    area.length > 40
+  ) return '';
+
+  const title = step.split(/[:：\n]/, 1)[0];
+
+  const verb = title.match(
+    /재장착|장착|설치|분리|교체|조립|조정|조이기|조임|고정|연결|청소|세척|부착|규격|정렬/
+  )?.[0];
+
+  return verb ? area + ' ' + verb : '';
+}
+
 function publicUrl(value: unknown) {
   if (typeof value !== 'string') return;
   try {
@@ -47,7 +67,33 @@ export function parseResources(kind: AsResourceKind, response: unknown): AsResou
       const image = publicUrl(hit.thumbnail_url) ?? publicUrl(hit.image_url);
       if (image) add(publicUrl(hit.source_url) ?? publicUrl(hit.image_url), hit.title || hit.source_domain || '이미지 출처', image);
     } else if (hit.link_type === 'product_page' && hit.link_status === 'verified') {
-      add(publicUrl(hit.product_url), hit.title);
+      if (
+          typeof hit.title !== 'string' ||
+          !hit.title.trim()
+        ) continue;
+
+        const price =
+          hit.currency === 'KRW' &&
+          Number.isFinite(hit.price) &&
+          hit.price > 0
+            ? ' · 검색가 ' +
+              hit.price.toLocaleString('ko-KR') +
+              '원'
+            : '';
+
+        const photo = [
+          'merchant_official',
+          'manufacturer_official',
+          'matched_search',
+        ].includes(hit.image_status)
+          ? publicUrl(hit.image_url)
+          : undefined;
+
+        add(
+          publicUrl(hit.product_url),
+          hit.title + price,
+          photo,
+        );
     } else if (hit.merchant) {
       const search = hit.link_type === 'search_page' || hit.link_type === 'comparison_page';
       add(publicUrl(hit.fallback_search_url) ?? (search ? publicUrl(hit.product_url) ?? publicUrl(hit.source_url) : undefined),
