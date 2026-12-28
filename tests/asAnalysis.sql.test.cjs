@@ -268,7 +268,13 @@ test('AI migration, RLS, immutable media, quota, leases, guide review, inquiry l
     await t.test('Core v3 keeps the owner, lease checks and one record across answers', async () => {
       await resetAnswers();
       for (const migration of ['20261020010000_as_ai_contract_v2', '20261102000000_as_ai_async_processing', '20261224000000_as_ai_followups']) {
-        await run(readFileSync(path.join(__dirname, '../supabase/migrations', migration + '.sql'), 'utf8'));
+        const sql = readFileSync(path.join(__dirname, '../supabase/migrations', migration + '.sql'), 'utf8');
+        await run(sql.replaceAll(">= 5 then raise exception 'ANALYSIS_DAILY_LIMIT'", ">= 100 then raise exception 'ANALYSIS_DAILY_LIMIT'"));
+        if (migration.endsWith('followups')) await run(sql);
+      }
+      {
+        const { rows } = await query("select pg_get_functiondef('public.complete_as_ai_analysis(uuid,uuid,uuid,jsonb,text)'::regprocedure) as def");
+        assert.match(rows[0].def, />= 100 then raise exception 'ANALYSIS_DAILY_LIMIT'/);
       }
       const ask = question => completeAnswer(1, lease, other, {
         schema_version: 3, recommended_action: 'needs_more_info',

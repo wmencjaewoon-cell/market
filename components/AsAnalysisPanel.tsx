@@ -226,7 +226,7 @@ export default function AsAnalysisPanel({ homeId, assets, description, categorie
       {!skipAI ? <>
       <View style={styles.row}><Ionicons name="scan-outline" size={22} color={theme.primary} /><Text style={styles.title}>AI 사전 분석</Text></View>
       <Text style={styles.text}>첨부 선택 · 사진 최대 5장 · 영상 1개, 60초 이하</Text>
-      <Text style={styles.text}>분석 답변은 24시간 동안 5회까지 이용할 수 있으며, 실패한 분석은 차감되지 않습니다.</Text>
+      <Text style={styles.text}>최근 24시간의 완료된 분석만 이용 한도에 포함됩니다.</Text>
       <Text style={styles.label}>전기·가스·누전·벽 내부 배관·구조 균열·천장 누수·보일러 문제가 관련되어 있나요?</Text>
       <View style={styles.choices}>
         {([['none', '아니요'], ['hazard', '해당해요'], ['unsure', '잘 모르겠어요']] as const).map(([value, label]) => <TouchableOpacity key={value} style={styles.check} disabled={busy} accessibilityRole="radio" accessibilityLabel={label} accessibilityState={{ checked: safety === value }} onPress={() => { invalidate(); setSafety(value); setHazards([]); }}>

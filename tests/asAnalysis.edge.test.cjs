@@ -163,7 +163,7 @@ test('status is owner-scoped and does not leak provider file references', async 
 test('quota errors and malformed input remain explicit failures', async () => {
   await withHandler({ rpcError: 'ANALYSIS_DAILY_LIMIT' }, async invoke => {
     const response = await invoke({ action: 'prepare', id: analysisId, input });
-    assert.equal(response.status, 429); assert.match((await response.json()).error, /5회/);
+    assert.equal(response.status, 429); assert.match((await response.json()).error, /24시간.*한도/);
   });
   await withHandler({}, async (invoke, calls) => {
     assert.equal((await invoke({ action: 'prepare', id: analysisId, input: { ...input, consent_version: '' } })).status, 400);
@@ -210,7 +210,8 @@ test('Core receives signed media and previous answers without home identifiers o
     assert.equal(payload.user_id, owner);
     assert.equal(payload.home_id, undefined);
     assert.equal(payload.media.length, 2);
-    assert.match(payload.description, /오른쪽/);
+    assert.match(payload.description, /어디\?\n답변: 오른쪽/);
+    assert.deepEqual(payload.clarification_history, record.input_payload.clarification_history);
     assert.deepEqual(payload.clarification_answer, answer);
     assert.ok(!calls.some(call => call.name === 'complete_as_ai_analysis'));
   });
@@ -353,5 +354,24 @@ test('local hazard referrals use the authenticated home and only server-selected
   await withHandler({ nearby: true, missing: true }, async (invoke, calls) => {
     assert.equal((await invoke({ home_id: owner, policy_hazards: ['gas'] })).status, 403);
     assert.ok(!calls.some(call => call.url));
+  });
+});
+
+test('callback preserves professional evidence and handles a failed job even without an error message', async () => {
+  const lease_id = '20000000-0000-4000-8000-000000000001';
+  const raw_result = { ...preliminaryAnswer, recommended_action: 'expert_required', risk_level: 'medium', safety_uncertain: false,
+    tools: [], parts: [], repair_steps: [], stop_conditions: [], safe_checks: [], professional_checks: ['결합 상태 확인'],
+    likely_parts: ['손잡이'], professional_tools: ['고정구'], repair_overview: ['파손된 고정부 복구'], service_search: ['가구 수리'] };
+  const body = { analysis_id: analysisId, user_id: owner, lease_id, raw_result, presentation: { difficulty: 'moderate' } };
+  await withHandler({ record: { status: 'processing', lease_id }, callback: true }, async (invoke, calls) => {
+    assert.equal((await (await invoke({ ...body, status: 'failed' })).json()).failed, true);
+    assert.equal((await invoke(body)).status, 200);
+    const completed = calls.filter(call => call.name === 'complete_as_ai_analysis');
+    assert.equal(completed.length, 1);
+    const saved = completed[0].args.p_result;
+    for (const field of ['reason','risk_level','recommended_action','possible_causes','professional_checks','professional_tools','repair_overview','service_search']) {
+      assert.deepEqual(saved[field], raw_result[field], field);
+    }
+    assert.equal(saved.difficulty, 'moderate');
   });
 });

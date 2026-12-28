@@ -5,25 +5,18 @@ alter table public.as_ai_analyses drop constraint if exists as_ai_analyses_resul
 alter table public.as_ai_analyses add constraint as_ai_analyses_result_schema_check
   check (status <> 'completed' or (result is not null and coalesce(result->>'schema_version', '') in ('1', '2', '3')));
 
-create or replace function public.complete_as_ai_analysis(p_id uuid, p_user_id uuid, p_lease uuid, p_result jsonb, p_model text)
-returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
-declare a public.as_ai_analyses;
+-- Upgrade just the v2 schema guard. Preserve deployed quotas, leases and privileges.
+do $upgrade$
+declare
+  definition text := pg_get_functiondef('public.complete_as_ai_analysis(uuid,uuid,uuid,jsonb,text)'::regprocedure);
+  v2 text := $guard$coalesce(p_result->>'schema_version', '') not in ('1', '2')$guard$;
+  v3 text := $guard$coalesce(p_result->>'schema_version', '') not in ('1', '2', '3')$guard$;
 begin
-  perform pg_advisory_xact_lock(hashtextextended('as-ai:' || p_user_id::text, 0));
-  select * into a from public.as_ai_analyses where id = p_id and user_id = p_user_id for update;
-  if not found then raise exception 'ANALYSIS_NOT_FOUND'; end if;
-  if a.status = 'completed' then return to_jsonb(a); end if;
-  if a.status <> 'processing' or a.lease_id is null or a.lease_id is distinct from p_lease
-    or a.processing_started_at is null or a.processing_started_at <= now() - interval '10 minutes' then raise exception 'ANALYSIS_LEASE_EXPIRED'; end if;
-  if p_result is null or jsonb_typeof(p_result) is distinct from 'object'
-    or coalesce(p_result->>'schema_version', '') not in ('1', '2', '3') then raise exception 'INVALID_ANALYSIS_RESULT'; end if;
-  if (select count(*) from public.as_ai_analyses where user_id = p_user_id
-    and status = 'completed' and completed_at > now() - interval '24 hours') >= 5 then raise exception 'ANALYSIS_DAILY_LIMIT'; end if;
-  update public.as_ai_analyses set status = 'completed', result = p_result, model = p_model,
-    completed_at = now(), error_message = null where id = p_id returning * into a;
-  return to_jsonb(a);
+  if strpos(definition, v2) > 0 then
+    execute replace(definition, v2, v3);
+  end if;
 end;
-$$;
+$upgrade$;
 
 -- Lock the exact question before replacing the result. A retry must never
 -- apply a previous selection to a new card with the same option values.

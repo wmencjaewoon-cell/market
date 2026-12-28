@@ -71,7 +71,7 @@ function databaseFailure(
 ) {
   const messages = {
     ANALYSIS_DAILY_LIMIT:
-      '최근 24시간 동안 분석 답변 5회를 모두 이용했습니다. 실패한 분석은 횟수에 포함되지 않습니다.',
+      '최근 24시간 동안 분석 답변 한도를 모두 이용했습니다. 실패한 분석은 횟수에 포함되지 않습니다.',
 
     ANALYSIS_RATE_LIMIT:
       '요청이 너무 빠르게 이어지고 있습니다. 잠시 후 다시 시도해 주세요. 실패한 분석은 이용 횟수에 포함되지 않습니다.',
@@ -1035,6 +1035,7 @@ Deno.serve(
                       model,
 
                       description: coreDescription(input),
+                      clarification_history: input.clarification_history ?? [],
 
                       categories:
                         input.categories,

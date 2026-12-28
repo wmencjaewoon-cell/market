@@ -59,10 +59,12 @@ test('rejects missing consent, unknown risk answer, invalid metadata and excess 
     { media: Array(2).fill({ mime_type: 'video/mp4', bytes: 10, duration_seconds: 10 }) },
   ]) assert.throws(() => policy.parseAnalysisInput({ ...input, ...change }));
 });
-test('text-only questions with missing procedures hide observations and refer to professionals', () => {
+test('text-only questions with missing procedures hide observations and withhold a verdict', () => {
   const result = policy.applyAsSafetyPolicy({ ...input, media: [] }, model, []);
-  assert.equal(result.recommended_action, 'expert_required');
-  assert.equal(result.diy_possible, false);
+  assert.equal(result.recommended_action, 'needs_more_info');
+  assert.equal(result.report_status, 'manual_unavailable');
+  assert.equal(result.expert_required, null);
+  assert.equal(result.diy_possible, null);
   assert.equal(result.guide, null);
   assert.deepEqual(result.observations, []);
   assert.deepEqual(result.possible_causes, model.possible_causes);
@@ -194,9 +196,9 @@ test('published, reviewed, matching guide is required; model-supplied procedures
   assert.equal('steps' in result, false);
   for (const guides of [[], [{ ...guide, status: 'draft' }], [{ ...guide, reviewed_by: null }], [{ ...guide, key: 'furniture_felt_pad' }]]) {
     const rejected = policy.applyAsSafetyPolicy(input, model, guides);
-    assert.equal(rejected.recommended_action, 'expert_required');
+    assert.equal(rejected.report_status, 'manual_unavailable');
     assert.equal(rejected.guide, null);
-    assert.equal(rejected.diy_possible, false);
+    assert.equal(rejected.diy_possible, null);
   }
 });
 test('complex work and medium-risk work do not expose repair steps', () => {
@@ -465,7 +467,51 @@ test('same questions and duplicate options are suppressed across Core rounds', (
   const history = [{ question: '어디에서 새나요', ...card.options[0] }];
   const answered = { ...faucetInput, clarification_history: history, clarification_answer: { question: '언제?', value: 'free_text', label: '어제' } };
   assert.match(policy.coreDescription(answered), /위쪽/);
-  assert.doesNotMatch(policy.coreDescription(answered), /어디에서/);
-  assert.equal(policy.applyAsSafetyPolicy(answered, faucetModel, []).recommended_action, 'expert_required');
+  assert.match(policy.coreDescription(answered), /어디에서/);
+  const repeated = policy.applyAsSafetyPolicy(answered, faucetModel, []);
+  assert.equal(repeated.report_status, 'insufficient');
+  assert.equal(repeated.recommended_action, 'needs_more_info');
+  assert.equal(repeated.clarification, null);
   assert.equal(policy.inputSafetyResult({ ...answered, clarification_history: [{ ...history[0], label: '가스 냄새' }] }).recommended_action, 'emergency');
+});
+
+test('ordinary Korean words and negative findings are not observed hazards', () => {
+  for (const description of ['보호 장갑과 금속 부품', '눈에 보이는 작은 금속 나사', '벽지에 물 자국', '수전 가스켓 균열',
+    '타는 냄새와 연기는 전혀 없어요', '스파크나 과열은 없어요', '플라스틱 손잡이 균열']) {
+    assert.equal(policy.inputSafetyResult({ ...input, description }), null, description);
+  }
+  for (const description of ['거실 보에 금이 갔어요', '기둥에 균열', '벽 속 누수', '연기는 없지만 가스가 새고 있어요',
+    '콘센트에 물기가 없지만 불꽃이 보여요', '누전이 없지는 않아요']) {
+    assert.ok(policy.inputSafetyResult({ ...input, description }), description);
+  }
+  const manual = { ...model, tools: ['보호 장갑'], parts: ['금속 손잡이'],
+    repair_steps: ['보이는 금속 나사의 위치를 확인합니다.', '흔들림을 확인합니다.'], stop_conditions: ['전선이 보이면 중단하세요.'] };
+  const result = policy.applyAsSafetyPolicy(input, manual, [guide]);
+  assert.equal(result.procedure_source, 'ai');
+  assert.deepEqual(result.repair_steps, manual.repair_steps);
+  assert.equal(policy.applyAsSafetyPolicy(input, { ...manual, repair_steps: ['전선 연결'] }, []).diy_possible, false);
+  assert.equal(policy.applyAsSafetyPolicy(input, { ...manual, parts: [], repair_steps: ['손잡이를 교체합니다.'] }, []).diy_possible, null);
+});
+
+test('Core validation failure and uncertainty are distinct from a professional assessment', () => {
+  const expert = { ...model, recommended_action: 'expert_required', professional_checks: ['고정부 확인'],
+    repair_overview: ['손상 부위 복원'], professional_tools: ['전용 공구'], service_search: ['가구 수리'] };
+  const referral = { ...expert, reason: '상세 안내를 검증하지 못했습니다. 작업 난이도와 자가 수리 가능 여부는 아직 판단하기 어렵습니다.' };
+  assert.equal(policy.reportStatus(referral), 'manual_unavailable');
+  const result = policy.applyAsSafetyPolicy(input, referral, []);
+  assert.equal(result.core_action, 'expert_required');
+  assert.equal(result.expert_required, null);
+  assert.equal(result.diy_possible, null);
+  assert.doesNotMatch(policy.reportLabel(result), /전문가/);
+  assert.deepEqual(result.repair_overview, []);
+  for (const safety_uncertain of [true, false]) {
+    const valid = policy.applyAsSafetyPolicy(input, { ...expert, safety_uncertain }, []);
+    assert.equal(valid.expert_required, true);
+    for (const key of ['professional_checks', 'repair_overview', 'professional_tools', 'service_search']) assert.deepEqual(valid[key], expert[key]);
+  }
+  const high = policy.applyAsSafetyPolicy(input, { ...expert, risk_level: 'high' }, []);
+  assert.deepEqual(high.professional_checks, expert.professional_checks);
+  assert.deepEqual(high.repair_steps, []);
+  assert.deepEqual(high.purchase_search, []);
+  assert.throws(() => policy.applyAsSafetyPolicy(input, { ...expert, reason: '분석 결과의 형식을 확인하지 못했습니다.' }, []), /검증/);
 });
