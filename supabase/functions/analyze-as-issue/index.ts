@@ -1,8 +1,11 @@
+import { parseResources, resourceItems } from '../_shared/asResources.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.4';
 
 import {
   AS_MEDIA_BUCKET,
   AS_MIME_EXTENSIONS,
+  clarificationAnswers,
+  coreConversation,
   inputSafetyResult,
   parseAnalysisInput,
   type AsAnalysisRecord,
@@ -51,8 +54,8 @@ function publicRecord(
     status:
       row.status,
 
-    result:
-      row.result,
+    result: row.result,
+    answers: clarificationAnswers(row.input_payload),
 
     error_message:
       row.error_message,
@@ -68,7 +71,7 @@ function databaseFailure(
 ) {
   const messages = {
     ANALYSIS_DAILY_LIMIT:
-      '최근 24시간 동안 분석 답변 5회를 모두 이용했습니다. 실패한 분석은 횟수에 포함되지 않습니다.',
+      '최근 24시간 동안 분석 답변 한도를 모두 이용했습니다. 실패한 분석은 횟수에 포함되지 않습니다.',
 
     ANALYSIS_RATE_LIMIT:
       '요청이 너무 빠르게 이어지고 있습니다. 잠시 후 다시 시도해 주세요. 실패한 분석은 이용 횟수에 포함되지 않습니다.',
@@ -535,150 +538,63 @@ Deno.serve(
     }
 
 
-    // ==========================================
-// CLARIFICATION
-// ==========================================
-
-if (
-  body.action === 'clarify'
-) {
-  const value =
-    typeof body.value === 'string'
-      ? body.value.trim()
-      : '';
-
-  if (
-    !value
-    || !/^[a-z0-9]+(?:_[a-z0-9]+)*$/
-      .test(value)
-  ) {
-    return json(
-      {
-        error:
-          '추가 확인 답변이 올바르지 않습니다.',
-      },
-      400,
-    );
-  }
-
-  const {
-    data,
-    error,
-  } =
-    await db.rpc(
-      'reopen_as_ai_analysis_for_clarification',
-      {
-        p_id:
-          id,
-
-        p_user_id:
-          user.id,
-
-        p_value:
-          value,
-      },
-    );
-
-  if (error) {
-    if (
-      error.message.includes(
-        'ANALYSIS_NOT_FOUND',
-      )
-    ) {
-      return json(
-        {
-          error:
-            '분석 기록을 찾을 수 없습니다.',
-        },
-        404,
-      );
+    if (body.action === 'resources') {
+      const { kind, item } = body;
+      if ((kind !== 'images' && kind !== 'products') || typeof item !== 'string') {
+        return json({ error: '검색 항목을 확인해 주세요.' }, 400);
+      }
+      const { data: analysis, error } = await db.from('as_ai_analyses').select('result,input_payload')
+        .eq('id', id).eq('user_id', user.id).eq('status', 'completed').maybeSingle();
+      const result = analysis?.result;
+      if (error || !result || analysis.input_payload?.safety_answer !== 'none'
+        || !resourceItems(result, kind).includes(item)) {
+        return json({ error: '본인 분석에 포함된 물품만 검색할 수 있습니다.' }, 403);
+      }
+      if (result.procedure_source === 'guide') {
+        const { data: guide } = await db.from('as_repair_guides').select('reviewed_at')
+          .eq('key', result.guide?.key).eq('status', 'published').not('reviewed_by', 'is', null).maybeSingle();
+        if (!guide?.reviewed_at || guide.reviewed_at !== result.guide?.reviewed_at) {
+          return json({ error: '가이드의 검수 상태를 확인할 수 없습니다.' }, 409);
+        }
+      }
+      try {
+        const base = (Deno.env.get('AS_AI_SEARCH_BASE_URL') || backendUrl.replace(/\/+$/, '') + '/api/v1').replace(/\/+$/, '');
+        const endpoint = new URL(base + '/search/' + kind);
+        endpoint.searchParams.set('query', item);
+        endpoint.searchParams.set('limit', '4');
+        const web = endpoint.pathname.startsWith('/api/v1/web/');
+        if (web && endpoint.protocol !== 'https:') throw new Error();
+        const response = await fetch(endpoint.href, {
+          headers: web ? { Authorization: auth } : {}, redirect: 'error', signal: AbortSignal.timeout(18000),
+        });
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (!['success', 'partial', 'no_results'].includes(data.status)) throw new Error();
+        return json({ resources: parseResources(kind, data) });
+      } catch {
+        return json({ error: '검색 서버에 연결하지 못했습니다.' }, 502);
+      }
     }
 
-    if (
-      error.message.includes(
-        'INVALID_CLARIFICATION_OPTION',
-      )
-    ) {
-      return json(
-        {
-          error:
-            '선택할 수 없는 답변입니다. 다시 확인해 주세요.',
-        },
-        400,
-      );
+    if (body.action === 'clarify') {
+      const question = typeof body.question === 'string' ? body.question.trim() : '';
+      const value = typeof body.value === 'string' ? body.value.trim() : '';
+      const answer = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!question || question.length > 200 || Boolean(value) === Boolean(answer)
+        || answer.length > 120 || value.length > 80 || (value && !/^[a-z0-9]+(?:_[a-z0-9]+)*$/.test(value))) {
+        return json({ error: '추가 확인 답변이 올바르지 않습니다.' }, 400);
+      }
+      const { data, error } = await db.rpc('reopen_as_ai_analysis_for_clarification', {
+        p_id: id, p_user_id: user.id, p_question: question, p_value: value || null, p_text: answer || null,
+      });
+      if (error) {
+        if (error.message.includes('INVALID_CLARIFICATION_OPTION')) return json({ error: '선택지를 다시 확인해 주세요.' }, 400);
+        if (error.message.includes('ANALYSIS_CLARIFICATION_NOT_REQUIRED')) return json({ error: '질문이 변경되었습니다. 결과를 다시 확인해 주세요.' }, 409);
+        if (error.message.includes('ANALYSIS_NOT_FOUND')) return json({ error: '분석 기록을 찾을 수 없습니다.' }, 404);
+        return json(databaseFailure(error.message), 409);
+      }
+      return json({ analysis: publicRecord(data) });
     }
-
-    if (
-      error.message.includes(
-        'ANALYSIS_CLARIFICATION_ALREADY_USED',
-      )
-    ) {
-      return json(
-        {
-          error:
-            '추가 확인은 한 번만 진행할 수 있습니다.',
-        },
-        409,
-      );
-    }
-
-    if (
-      error.message.includes(
-        'ANALYSIS_CLARIFICATION_NOT_REQUIRED',
-      )
-      || error.message.includes(
-        'ANALYSIS_CLARIFICATION_MISSING',
-      )
-    ) {
-      return json(
-        {
-          error:
-            '현재 분석에는 추가 확인이 필요하지 않습니다.',
-        },
-        409,
-      );
-    }
-
-    if (
-      error.message.includes(
-        'ANALYSIS_NOT_COMPLETED',
-      )
-    ) {
-      return json(
-        {
-          error:
-            '기존 분석이 아직 완료되지 않았습니다.',
-        },
-        409,
-      );
-    }
-
-    console.error(
-      'reopen_as_ai_analysis_for_clarification failed',
-      {
-        message:
-          error.message,
-      },
-    );
-
-    return json(
-      {
-        error:
-          '추가 확인 답변을 저장하지 못했습니다.',
-      },
-      500,
-    );
-  }
-
-  return json(
-    {
-      analysis:
-        publicRecord(
-          data,
-        ),
-    },
-  );
-}
 
     // ==========================================
     // PREPARE
@@ -711,6 +627,9 @@ if (
         );
       }
 
+      if (clarificationAnswers(input).length) {
+        return json({ error: '추가 답변은 분석 후에만 등록할 수 있습니다.' }, 400);
+      }
       if (input.home_id) {
         const { data: ownedHome, error: homeError } = await db
           .from('user_homes')
@@ -1115,18 +1034,13 @@ if (
 
                       model,
 
-                      description:
-                        input.description,
+                      ...coreConversation(input),
 
                       categories:
                         input.categories,
 
                       symptoms:
                         input.symptoms,
-
-                      clarification_answer:
-                        input.clarification_answer
-                        ?? null,
 
                       // Exact addresses and coordinates never leave Supabase.
                       home_context:

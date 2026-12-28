@@ -265,5 +265,45 @@ test('AI migration, RLS, immutable media, quota, leases, guide review, inquiry l
       assert.equal((await query('select completed_at=created_at as backfilled from as_ai_analyses where id=$1', [quotaId(2)])).rows[0].backfilled, true);
       await assert.rejects(completeAnswer(1), /ANALYSIS_DAILY_LIMIT/);
     });
+    await t.test('Core v3 keeps the owner, lease checks and one record across answers', async () => {
+      await resetAnswers();
+      for (const migration of ['20261020010000_as_ai_contract_v2', '20261102000000_as_ai_async_processing', '20261224000000_as_ai_followups']) {
+        const sql = readFileSync(path.join(__dirname, '../supabase/migrations', migration + '.sql'), 'utf8');
+        await run(sql.replaceAll(">= 5 then raise exception 'ANALYSIS_DAILY_LIMIT'", ">= 100 then raise exception 'ANALYSIS_DAILY_LIMIT'"));
+        if (migration.endsWith('followups')) await run(sql);
+      }
+      {
+        const { rows } = await query("select pg_get_functiondef('public.complete_as_ai_analysis(uuid,uuid,uuid,jsonb,text)'::regprocedure) as def");
+        assert.match(rows[0].def, />= 100 then raise exception 'ANALYSIS_DAILY_LIMIT'/);
+      }
+      const ask = question => completeAnswer(1, lease, other, {
+        schema_version: 3, recommended_action: 'needs_more_info',
+        clarification: { question, options: [{ value: 'one', label: '한 곳' }] },
+      });
+      const respond = (question, value, text, uid = other) => query(
+        'select reopen_as_ai_analysis_for_clarification($1,$2,$3,$4,$5)', [quotaId(1), uid, question, value, text]);
+      await reserveAnswer(1);
+      await claimAnswer(1);
+      await assert.rejects(completeAnswer(1, lease, other, { schema_version: 4 }), /INVALID_ANALYSIS_RESULT/);
+      await ask('범위');
+      await asUser(other, () => assert.rejects(respond('범위', 'one', null), /permission denied/));
+      await assert.rejects(service(() => respond('범위', 'one', null, admin)), /ANALYSIS_NOT_FOUND/);
+      await assert.rejects(service(() => respond('범위', 'bad', null)), /INVALID_CLARIFICATION_OPTION/);
+      await service(() => respond('범위', 'one', null));
+      await assert.rejects(service(() => respond('범위', 'one', null)), /NOT_REQUIRED/);
+      await assert.rejects(claimAnswer(1), /RATE_LIMIT/);
+      await endCooldown();
+      await claimAnswer(1);
+      await ask('시작 시점');
+      await assert.rejects(service(() => respond('범위', 'one', null)), /NOT_REQUIRED/);
+      await service(() => respond('시작 시점', null, '어제부터'));
+      await endCooldown();
+      await claimAnswer(1);
+      await completeAnswer(1, lease, other, { schema_version: 3, recommended_action: 'expert_required' });
+      const { rows } = await query('select input_payload from as_ai_analyses where user_id=$1', [other]);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].input_payload.clarification_history[0].label, '한 곳');
+      assert.equal(rows[0].input_payload.clarification_answer.label, '어제부터');
+    });
   } finally { await db.close(); }
 });

@@ -14,11 +14,18 @@ const input = {
 
 async function withHandler(overrides, callback) {
   const previous = global.Deno;
+  const originalFetch = global.fetch;
+  global.fetch = async (url, init) => {
+    calls.push({ url, headers: init.headers, payload: init.body ? JSON.parse(init.body) : null });
+    if (overrides.search) return Response.json({ documents: overrides.search(new URL(url).searchParams.get('query')) });
+    return overrides.response ?? Response.json({ accepted: true, analysis_id: analysisId }, { status: 202 });
+  };
   let handler;
   const calls = [];
-  const environment = { SUPABASE_URL: 'https://test.invalid', SUPABASE_ANON_KEY: 'anon', SUPABASE_SERVICE_ROLE_KEY: 'service', GEMINI_API_KEY: 'test', AS_AI_MODEL: 'test-model', AS_AI_ENABLED: 'true', ...overrides.env };
+  const environment = { SUPABASE_URL: 'https://test.invalid', SUPABASE_ANON_KEY: 'anon', SUPABASE_SERVICE_ROLE_KEY: 'service', AS_AI_BACKEND_URL: 'https://core.invalid', AS_AI_BACKEND_SECRET: 'test', AS_AI_CALLBACK_SECRET: 'callback', AS_AI_MODEL: 'test-model', AS_AI_ENABLED: 'true', ...overrides.env };
   const row = { id: analysisId, user_id: owner, status: 'uploading', attempts: 0, result: null, error_message: null, created_at: new Date().toISOString(), input_payload: input, provider_file_names: ['files/private'], ...overrides.record };
   const db = {
+    storage: { from: () => ({ createSignedUrl: async path => ({ data: { signedUrl: 'https://test.invalid/' + path } }) }) },
     rpc: async (name, args) => {
       calls.push({ name, args });
       const error = overrides.rpcErrors?.[name] || overrides.rpcError;
@@ -32,11 +39,15 @@ async function withHandler(overrides, callback) {
         eq: (field, value) => { filters.push([field, value]); return builder; },
         neq: (field, value) => { filters.push([field, 'neq', value]); return builder; },
         not: () => builder,
+        limit: () => builder,
+        gte: () => builder, lte: () => builder,
+        range: (start, end) => ({ data: (overrides.stores ?? []).slice(start, end + 1), error: overrides.storeError }),
         order: () => builder,
         update: values => { calls.push({ table, values, filters }); return builder; },
-        then: (resolve, reject) => Promise.resolve({ data: [], error: null }).then(resolve, reject),
+        then: (resolve, reject) => Promise.resolve({ data: table === 'as_ai_media' ? overrides.media ?? [] : [], error: null }).then(resolve, reject),
         maybeSingle: async () => {
           calls.push({ table, filters });
+          if (table === 'user_homes' && overrides.home) return { data: overrides.home };
           if (table === 'profiles') return { data: { status: overrides.status || 'active', role: overrides.role === undefined ? 'admin' : overrides.role }, error: null };
           return { data: overrides.missing ? null : row, error: null };
         },
@@ -56,15 +67,6 @@ async function withHandler(overrides, callback) {
       if (name.startsWith('https://esm.sh/')) return { createClient };
       if (!name.endsWith('.ts')) return original(name);
       const exports = load(path.resolve(path.dirname(filename), name));
-      if (name.endsWith('asGemini.ts') && overrides.provider) {
-        return { ...exports, deleteProviderFiles: async () => [], AsGemini: class {
-          async analyze(...args) {
-            calls.push({ provider: 'analyze' });
-            if (typeof overrides.provider === 'number') throw new exports.GeminiRequestError('analyze', overrides.provider, overrides.provider === 429 ? 'quota' : 'unavailable');
-            return overrides.provider(...args);
-          }
-        } };
-      }
       return exports;
     };
     loaded._compile(compiled.outputText, filename);
@@ -72,12 +74,12 @@ async function withHandler(overrides, callback) {
   };
   global.Deno = { env: { get: name => environment[name] }, serve: fn => { handler = fn; } };
   try {
-    load(path.resolve(__dirname, '../supabase/functions/analyze-as-issue/index.ts'));
+    load(path.resolve(__dirname, '../supabase/functions', overrides.nearby ? 'nearby-as-places/index.ts' : overrides.callback ? 'complete-as-ai-analysis/index.ts' : 'analyze-as-issue/index.ts'));
     const invoke = (body, authenticated = true) => handler(new Request('https://test.invalid/function', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', ...(authenticated ? { Authorization: 'Bearer test' } : {}) }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(authenticated ? { Authorization: 'Bearer test', 'X-WMENC-AI-SECRET': 'callback' } : {}) }, body: JSON.stringify(body),
     }));
     await callback(invoke, calls);
-  } finally { global.Deno = previous; }
+  } finally { global.Deno = previous; global.fetch = originalFetch; }
 }
 
 test('AI endpoint rejects absent/invalid authentication and blocked/deleting accounts', async () => {
@@ -86,7 +88,7 @@ test('AI endpoint rejects absent/invalid authentication and blocked/deleting acc
   for (const status of ['blocked', 'deletion_pending']) await withHandler({ status }, async invoke => assert.equal((await invoke({ action: 'prepare', id: analysisId, input })).status, 403));
 });
 test('disabled or unconfigured AI fails explicitly without reserving quota or fabricating a report', async () => {
-  for (const env of [{ AS_AI_ENABLED: 'false' }, { GEMINI_API_KEY: '' }, { AS_AI_MODEL: '' }]) {
+  for (const env of [{ AS_AI_ENABLED: 'false' }, { AS_AI_BACKEND_URL: '' }, { AS_AI_BACKEND_SECRET: '' }]) {
     await withHandler({ env }, async (invoke, calls) => {
       const response = await invoke({ action: 'prepare', id: analysisId, input });
       assert.equal(response.status, 503);
@@ -164,7 +166,7 @@ test('status is owner-scoped and does not leak provider file references', async 
 test('quota errors and malformed input remain explicit failures', async () => {
   await withHandler({ rpcError: 'ANALYSIS_DAILY_LIMIT' }, async invoke => {
     const response = await invoke({ action: 'prepare', id: analysisId, input });
-    assert.equal(response.status, 429); assert.match((await response.json()).error, /5회/);
+    assert.equal(response.status, 429); assert.match((await response.json()).error, /24시간.*한도/);
   });
   await withHandler({}, async (invoke, calls) => {
     assert.equal((await invoke({ action: 'prepare', id: analysisId, input: { ...input, consent_version: '' } })).status, 400);
@@ -199,46 +201,63 @@ const preliminaryAnswer = {
   risk_level: 'unknown', recommended_action: 'needs_more_info', repairability: 'unknown',
   reason: '사진이 없어 상태 확인이 필요합니다.', follow_up_questions: [], limitations: ['외관을 확인하지 못했습니다.'], guide_key: null,
 };
-test('only validated successful answers invoke atomic completion', async () => {
-  await withHandler({ record: { input_payload: { ...input, media: [] } }, provider: () => preliminaryAnswer }, async (invoke, calls) => {
-    const response = await invoke({ action: 'analyze', id: analysisId, user_id: 'attacker' });
-    assert.equal(response.status, 200);
+test('Core receives signed media and previous answers without home identifiers or addresses', async () => {
+  const answer = { value: 'free_text', question: '언제?', label: '어제부터' };
+  const media = [...input.media, { mime_type: 'video/mp4', bytes: 99, duration_seconds: 60 }];
+  const record = { status: 'processing', input_payload: { ...input, media, home_id: owner,
+    clarification_history: [{ ...answer, question: '어디?', label: '오른쪽' }], clarification_answer: answer } };
+  await withHandler({ record, media: media.map((item, i) => ({ ...item, path: String(i) })) }, async (invoke, calls) => {
+    const response = await invoke({ action: 'analyze', id: analysisId, user_id: 'other' });
+    assert.equal((await response.json()).analysis.status, 'processing');
+    const { payload } = calls.find(call => call.url === 'https://core.invalid/analyze-supabase/start');
+    assert.equal(payload.user_id, owner);
+    assert.equal(payload.home_id, undefined);
+    assert.equal(payload.media.length, 2);
+    assert.equal(payload.description, input.description);
+    assert.deepEqual(payload.clarification_history, record.input_payload.clarification_history);
+    assert.deepEqual(payload.clarification_answer, answer);
+    assert.ok(!calls.some(call => call.name === 'complete_as_ai_analysis'));
+  });
+});
+
+test('only authenticated, validated callbacks invoke atomic completion', async () => {
+  const lease = '20000000-0000-4000-8000-000000000001';
+  const record = { status: 'processing', lease_id: lease };
+  const raw = { ...preliminaryAnswer, safe_checks: [], professional_checks: [], likely_parts: [], tools: [], parts: [],
+    repair_steps: [], stop_conditions: [], clarification: { question: '어디인가요?', options: [
+      { value: 'left', label: '왼쪽' }, { value: 'right', label: '오른쪽' }] } };
+  const body = { analysis_id: analysisId, user_id: owner, lease_id: lease, raw_result: raw, model: 'test-model' };
+  await withHandler({ record, callback: true }, async (invoke, calls) => {
+    assert.equal((await invoke(body, false)).status, 401);
+    assert.equal((await invoke({ ...body, lease_id: owner })).status, 409);
+    await invoke({ ...body, raw_result: {} });
+    assert.ok(calls.some(call => call.name === 'fail_as_ai_analysis'));
+    assert.equal((await invoke(body)).status, 200);
     const completed = calls.filter(call => call.name === 'complete_as_ai_analysis');
     assert.equal(completed.length, 1);
-    assert.equal(completed[0].args.p_id, analysisId);
-    assert.equal(completed[0].args.p_user_id, owner);
-    assert.equal(completed[0].args.p_result.schema_version, 1);
+    assert.equal(completed[0].args.p_result.schema_version, 3);
+    assert.equal(completed[0].args.p_result.recommended_action, 'needs_more_info');
     assert.equal(completed[0].args.p_model, 'test-model');
-    assert.ok(completed[0].args.p_lease);
-    assert.equal((await response.json()).analysis.status, 'completed');
-    assert.equal(calls.some(call => call.values?.status === 'completed'), false, 'completion must not bypass the DB lock');
+    assert.equal(completed[0].args.p_lease, lease);
   });
 });
-test('faucet symptoms reach the provider and safety questions are saved as uncertainty, not a hazard finding', async () => {
-  const leak = { ...input, media: [], categories: ['누수/배관'], symptoms: ['물이 새요'], description: '화장실 세면대 수도꼭지에서 물이 샌다' };
-  const answer = { ...preliminaryAnswer, issue_area: '세면대 수도꼭지', problem_summary: '수도꼭지 누수에 대한 설명입니다.', possible_causes: ['수전 부품 마모 가능성'], follow_up_questions: ['주변 콘센트에 물이 닿았나요?'] };
-  await withHandler({ record: { input_payload: leak }, provider: () => answer }, async (invoke, calls) => {
-    const response = await invoke({ action: 'analyze', id: analysisId });
-    assert.equal(response.status, 200);
-    const result = (await response.json()).analysis.result;
-    assert.equal(calls.filter(call => call.provider === 'analyze').length, 1);
-    assert.equal(result.recommended_action, 'needs_more_info');
-    assert.equal(result.risk_level, 'unknown');
-    assert.deepEqual(result.hazards, []);
-    assert.deepEqual(result.follow_up_questions, answer.follow_up_questions);
-    assert.equal(result.guide, null);
-    assert.deepEqual(calls.find(call => call.name === 'complete_as_ai_analysis').args.p_result, result);
-  });
-  await withHandler({ record: { input_payload: { ...leak, description: '누수로 콘센트에서 불꽃이 나요' } }, provider: () => { throw new Error('must not call'); } }, async (invoke, calls) => {
-    const response = await invoke({ action: 'analyze', id: analysisId });
-    assert.equal(response.status, 200);
-    assert.equal((await response.json()).analysis.result.recommended_action, 'emergency');
-    assert.equal(calls.filter(call => call.provider === 'analyze').length, 0);
+
+test('clarification uses the authenticated owner and rejects forged histories or ambiguous answers', async () => {
+  await withHandler({}, async (invoke, calls) => {
+    const body = { id: analysisId, action: 'clarify', question: '어디?', text: '오른쪽' };
+    assert.equal((await invoke({ ...body, value: 'one' })).status, 400);
+    assert.equal((await invoke({ action: 'prepare', id: analysisId, input: { ...input,
+      clarification_answer: { value: 'one', label: '오른쪽', question: '어디?' } } })).status, 400);
+    assert.equal((await invoke(body)).status, 200);
+    const call = calls.find(call => call.name === 'reopen_as_ai_analysis_for_clarification');
+    assert.equal(call.args.p_user_id, owner);
+    assert.equal(call.args.p_text, '오른쪽');
   });
 });
-test('503, 429 and invalid answers never invoke quota completion', async () => {
-  for (const provider of [503, 429, () => ({ invalid: true })]) {
-    await withHandler({ record: { input_payload: { ...input, media: [] } }, provider }, async (invoke, calls) => {
+
+test('503, 429 and invalid Core acceptance never invoke quota completion', async () => {
+  for (const status of [503, 429, 202]) {
+    await withHandler({ record: { input_payload: { ...input, media: [] } }, response: Response.json({}, { status }) }, async (invoke, calls) => {
       const response = await invoke({ action: 'analyze', id: analysisId });
       assert.equal(response.status, 502);
       assert.equal(calls.filter(call => call.name === 'complete_as_ai_analysis').length, 0);
@@ -249,14 +268,14 @@ test('503, 429 and invalid answers never invoke quota completion', async () => {
   }
 });
 test('saved results are reused without another AI call or completion', async () => {
-  await withHandler({ record: { status: 'completed', result: preliminaryAnswer }, provider: () => { throw new Error('must not call'); } }, async (invoke, calls) => {
+  await withHandler({ record: { status: 'completed', result: preliminaryAnswer } }, async (invoke, calls) => {
     assert.equal((await invoke({ action: 'analyze', id: analysisId })).status, 200);
-    assert.equal(calls.filter(call => call.provider || call.name === 'complete_as_ai_analysis').length, 0);
+    assert.equal(calls.filter(call => call.url || call.name === 'complete_as_ai_analysis').length, 0);
   });
 });
 test('completion failures return sanitized codes without fabricating a completed answer', async () => {
   for (const [error, status] of [['ANALYSIS_DAILY_LIMIT', 429], ['ANALYSIS_LEASE_EXPIRED', 409], ['private database detail', 409]]) {
-    await withHandler({ record: { input_payload: { ...input, media: [] } }, provider: () => preliminaryAnswer, rpcErrors: { complete_as_ai_analysis: error } }, async (invoke, calls) => {
+    await withHandler({ record: { input_payload: { ...input, description: '가스 냄새', media: [] } }, rpcErrors: { complete_as_ai_analysis: error } }, async (invoke, calls) => {
       const response = await invoke({ action: 'analyze', id: analysisId });
       assert.equal(response.status, status);
       const data = await response.json();
@@ -287,4 +306,106 @@ test('prepare blocks exhausted or expired attachment drafts before returning upl
       assert.equal((await response.json()).analysis.status, status);
     });
   }
+});
+
+test('resource search uses only safe report items and never forwards private data to public search', async () => {
+  const result = { recommended_action: 'self_repair', risk_level: 'low', diy_possible: true,
+    hazards: [], safety_uncertain: false, procedure_source: 'ai', issue_area: '수납장',
+    tools: [], parts: ['손잡이'], purchase_search: [{ item: '손잡이' }, { item: '위조' }] };
+  const request = { action: 'resources', id: analysisId, kind: 'products', item: '손잡이' };
+  for (const change of [{ safety_uncertain: true }, { hazards: ['gas'] }, { recommended_action: 'expert_required' }, { risk_level: 'high' }]) {
+    await withHandler({ record: { status: 'completed', result: { ...result, ...change } } }, async (invoke, calls) => {
+      assert.equal((await invoke(request)).status, 403);
+      assert.ok(!calls.some(call => call.url));
+    });
+  }
+  const response = Response.json({ status: 'success', results: [
+    { title: '손잡이', product_url: 'https://store.example/item', link_type: 'product_page', link_status: 'verified' },
+    { title: '위험', product_url: 'javascript:alert(0)', link_type: 'product_page', link_status: 'verified' },
+    { title: '품절', product_url: 'https://store.example/bad', link_type: 'product_page', link_status: 'removed_or_discontinued' },
+  ], merchant_search_links: [{ merchant: '판매처', url: 'https://store.example/search' }] });
+  await withHandler({ record: { status: 'completed', result }, response }, async (invoke, calls) => {
+    assert.equal((await invoke({ ...request, item: '위조' })).status, 403);
+    const { resources } = await (await invoke(request)).json();
+    assert.deepEqual(resources.map(item => item.title), ['손잡이', '판매처 상품 검색']);
+    const call = calls.find(call => call.url);
+    assert.equal(call.url, 'https://core.invalid/api/v1/search/products?query=' + encodeURIComponent('손잡이') + '&limit=4');
+    assert.deepEqual(call.headers, {});
+    assert.ok(calls.find(call => call.table === 'as_ai_analyses').filters.some(([key, value]) => key === 'user_id' && value === owner));
+  });
+  await withHandler({ record: { status: 'completed', result }, response: Response.json({ status: 'partial', results: [
+    { thumbnail_url: 'http://unsafe.invalid', image_url: 'https://img.example/1', source_url: 'https://source.example/item' },
+    { image_url: 'https://127.0.0.1/test' },
+  ] }) }, async invoke => {
+    const { resources } = await (await invoke({ ...request, kind: 'images' })).json();
+    assert.equal(resources.length, 1);
+    assert.equal(resources[0].image, 'https://img.example/1');
+  });
+});
+
+test('local hazard referrals use the authenticated home and only server-selected service searches', async () => {
+  const options = { nearby: true, home: { latitude: 37, longitude: 127 }, env: { KAKAO_REST_API_KEY: 'mock' } };
+  await withHandler(options, async (invoke, calls) => {
+    const body = { home_id: owner, policy_hazards: ['gas'], purchase_search: ['ignored'], latitude: 0 };
+    assert.equal((await invoke({ ...body, policy_hazards: ['forged'] })).status, 400);
+    assert.equal((await invoke(body)).status, 200);
+    assert.ok(calls.find(call => call.table === 'user_homes').filters.some(([key, value]) => key === 'user_id' && value === owner));
+    const searches = calls.filter(call => call.url).map(call => new URL(call.url).searchParams);
+    assert.ok(searches.length);
+    assert.ok(searches.every(params => params.get('y') === '37' && params.get('query').includes('가스')));
+  });
+  await withHandler({ nearby: true, missing: true }, async (invoke, calls) => {
+    assert.equal((await invoke({ home_id: owner, policy_hazards: ['gas'] })).status, 403);
+    assert.ok(!calls.some(call => call.url));
+  });
+});
+
+test('callback preserves professional evidence and handles a failed job even without an error message', async () => {
+  const lease_id = '20000000-0000-4000-8000-000000000001';
+  const raw_result = { ...preliminaryAnswer, recommended_action: 'expert_required', risk_level: 'medium', safety_uncertain: false,
+    tools: [], parts: [], repair_steps: [], stop_conditions: [], safe_checks: [], professional_checks: ['결합 상태 확인'],
+    likely_parts: ['손잡이'], professional_tools: ['고정구'], repair_overview: ['파손된 고정부 복구'], service_search: ['가구 수리'] };
+  const body = { analysis_id: analysisId, user_id: owner, lease_id, raw_result, presentation: { difficulty: 'moderate' } };
+  await withHandler({ record: { status: 'processing', lease_id }, callback: true }, async (invoke, calls) => {
+    assert.equal((await (await invoke({ ...body, status: 'failed' })).json()).failed, true);
+    assert.equal((await invoke(body)).status, 200);
+    const completed = calls.filter(call => call.name === 'complete_as_ai_analysis');
+    assert.equal(completed.length, 1);
+    const saved = completed[0].args.p_result;
+    for (const field of ['reason','risk_level','recommended_action','possible_causes','professional_checks','professional_tools','repair_overview','service_search']) {
+      assert.deepEqual(saved[field], raw_result[field], field);
+    }
+    assert.equal(saved.difficulty, 'moderate');
+  });
+});
+
+test('registered home finds trade listings, excludes unrelated retailers, and keeps supply matches separate', async () => {
+  const result = { recommended_action: 'self_repair', issue_area: '가구 손잡이', risk_level: 'low', safety_uncertain: false,
+    hazards: [], parts: ['손잡이'], purchase_search: [{ item: '손잡이', store_types: ['철물점'] }], service_search: ['가구 손잡이 수리'] };
+  const store = { store_latitude: 37.01, store_longitude: 127, store_category: '가구', store_accepts_inquiries: true };
+  const options = { nearby: true, home: { latitude: 37, longitude: 127 }, env: { KAKAO_REST_API_KEY: 'mock' },
+    record: { status: 'completed', input_payload: { home_id: owner, safety_answer: 'none' }, result },
+    stores: [
+      ...Array.from({ length: 300 }, (_, id) => ({ ...store, id, display_name: '무관', store_category: '욕실' })),
+      { ...store, id: 'open', display_name: '목공소' }, { ...store, id: 'closed', display_name: '가구 수리', store_accepts_inquiries: false },
+    ], search: query => [
+      { id: 'retail', x: 127, y: 37, place_name: '가구점', category_name: '매장 > 가구판매점' },
+      { id: 'supplies', x: 127, y: 37, place_name: '시장철물', category_name: '쇼핑 > 철물점' },
+      { id: 'trade', x: 127.01, y: 37, place_name: '동네가구수리', category_name: '생활 > 수리서비스' },
+    ] };
+  const body = { analysis_id: analysisId, home_id: owner };
+  await withHandler(options, async (invoke, calls) => {
+    assert.equal((await invoke({ ...body, home_id: analysisId })).status, 403);
+    const data = await (await invoke(body)).json();
+    assert.deepEqual(data.internal.map(place => place.id), ['open']);
+    assert.deepEqual(data.external.map(place => place.name).sort(), ['동네가구수리', '시장철물'].sort());
+    assert.deepEqual(data.external.find(place => place.kind === 'supplies').matched_items, ['손잡이']);
+    assert.ok(calls.filter(call => call.url).every(call => new URL(call.url).searchParams.get('y') === '37'));
+  });
+  await withHandler({ ...options, storeError: true, search: query => query === '가구 수리'
+    ? [{ x: 127, y: 37, place_name: '가구수리센터', category_name: '수리' }] : [] }, async invoke => {
+    const data = await (await invoke(body)).json();
+    assert.ok(data.warning);
+    assert.equal(data.external[0].kind, 'service');
+  });
 });

@@ -61,11 +61,15 @@ function pollingDelay(milliseconds: number, signal?: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     const aborted = () => Object.assign(new Error('Polling aborted'), { name: 'AbortError' });
     if (signal?.aborted) { reject(aborted()); return; }
-    const timeout = setTimeout(resolve, milliseconds);
-    signal?.addEventListener('abort', () => {
+    const onAbort = () => {
       clearTimeout(timeout);
       reject(aborted());
-    }, { once: true });
+    };
+    const timeout = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, milliseconds);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -91,149 +95,58 @@ export async function pollAnalysisUntilComplete(id: string, options: {
   throw new AsAnalysisPollingTimeoutError(id);
 }
 
-export async function clarifyAsAnalysis(options: {
-  id: string;
-  value: string;
+type Progress = {
   onProgress: (label: string) => void;
-}): Promise<AsAnalysisRecord> {
-  const value =
-    options.value.trim();
+  signal?: AbortSignal;
+};
 
-  if (
-    !/^[a-z0-9]+(?:_[a-z0-9]+)*$/
-      .test(value)
-  ) {
-    throw new Error(
-      '추가 확인 답변이 올바르지 않습니다.',
-    );
+async function finishAnalysis(record: AsAnalysisRecord, options: Progress) {
+  if (record.status === 'completed') return record;
+  if (record.status === 'failed') {
+    throw new AsAnalysisRequestError(record.error_message || '분석에 실패했습니다.');
   }
-
-  const current =
-    await getAnalysisStatus(
-      options.id,
-    );
-
-  if (
-    current.status === 'completed'
-    && current.result
-    && current.result.recommended_action
-      !== 'needs_more_info'
-  ) {
-    return current;
-  }
-
-  /*
-   * 이미 두 번째 분석이 진행 중이면
-   * analyze를 다시 호출하지 않는다.
-   */
-  if (
-    current.status
-      === 'processing'
-  ) {
-    options.onProgress(
-      '추가 답변으로 최종 분석 중...',
-    );
-
-    return await pollAnalysisUntilComplete(
-      options.id,
-      {
-        intervalMs: 2000,
-
-        timeoutMs:
-          5 * 60 * 1000,
-
-        onProgress:
-          analysis => {
-            if (
-              analysis.status
-                === 'processing'
-            ) {
-              options.onProgress(
-                '추가 답변으로 최종 분석 중...',
-              );
-            }
-          },
-      },
-    );
-  }
-
-  if (
-    current.status === 'completed'
-    && current.result
-      ?.recommended_action
-      === 'needs_more_info'
-  ) {
-    options.onProgress(
-      '추가 답변 반영 중...',
-    );
-
-    await invokeAnalysis({
-      action: 'clarify',
-
-      id:
-        options.id,
-
-      value,
-    });
-  }
-
-  options.onProgress(
-    '추가 답변으로 최종 분석 중...',
-  );
-
-  const started =
-    await invokeAnalysis({
-      action: 'analyze',
-
-      id:
-        options.id,
-    });
-
-  if (
-    started.analysis.status
-      === 'completed'
-  ) {
-    return started.analysis;
-  }
-
-  if (
-    started.analysis.status
-      === 'failed'
-  ) {
-    throw new AsAnalysisRequestError(
-      started.analysis.error_message
-      || 'AI 분석에 실패했습니다. 다시 시도해 주세요.',
-    );
-  }
-
-  return await pollAnalysisUntilComplete(
-    options.id,
-    {
-      intervalMs: 2000,
-
-      timeoutMs:
-        5 * 60 * 1000,
-
-      onProgress:
-        analysis => {
-          if (
-            analysis.status
-              === 'processing'
-          ) {
-            options.onProgress(
-              '추가 답변으로 최종 분석 중...',
-            );
-          }
-        },
-    },
-  );
+  return pollAnalysisUntilComplete(record.id, { signal: options.signal });
 }
 
-export async function runAsAnalysis(options: {
+export type ClarificationReply = { value: string } | { text: string };
+
+export async function clarifyAsAnalysis(options: Progress & {
+  id: string;
+  question: string;
+  reply: ClarificationReply;
+  onAccepted: (record: AsAnalysisRecord) => void;
+}): Promise<AsAnalysisRecord> {
+  const { id, question, reply, signal } = options;
+  const text = 'text' in reply ? reply.text.trim() : null;
+  if ('value' in reply ? !/^[a-z0-9]+(?:_[a-z0-9]+)*$/.test(reply.value) : !text || text.length > 120) {
+    throw new Error('추가 확인 답변을 확인해 주세요.');
+  }
+  options.onProgress('추가 답변 반영 중...');
+  let current = await getAnalysisStatus(id);
+  // A lost response may already have advanced the server to the next card.
+  if (current.status === 'completed') {
+    if (current.result?.recommended_action !== 'needs_more_info'
+      || current.result.clarification?.question !== question) return current;
+    current = (await invokeAnalysis({ action: 'clarify', id, question, ...('value' in reply ? reply : { text }) })).analysis;
+  }
+  options.onAccepted(current);
+  options.onProgress('이전 답변을 반영해 다시 분석하고 있어요...');
+  if (current.status === 'processing') return finishAnalysis(current, options);
+  const start = () => invokeAnalysis({ action: 'analyze', id });
+  const started = await start().catch(async error => {
+    // claim_as_ai_analysis enforces a 15 second cooldown, even on a quick response.
+    if (!(error instanceof AsAnalysisRequestError) || error.code !== 'ANALYSIS_RATE_LIMIT') throw error;
+    options.onProgress('잠시 후 답변을 반영해 다시 분석합니다...');
+    await pollingDelay(15000, signal);
+    return start();
+  });
+  return finishAnalysis(started.analysis, options);
+}
+
+export async function runAsAnalysis(options: Progress & {
   id: string;
   input: Omit<AsAnalysisInput, 'media'>;
   assets: ImagePickerAsset[];
-  onProgress: (label: string) => void;
 }): Promise<AsAnalysisRecord> {
   const media: AsMediaSpec[] = [];
 
@@ -276,48 +189,8 @@ export async function runAsAnalysis(options: {
       input,
     });
 
-  if (
-    prepared.analysis.status
-      === 'completed'
-  ) {
-    return prepared.analysis;
-  }
-
-  /*
-   * 이미 processing이라면
-   * 서버에서 AI 분석이 진행 중인 상태다.
-   *
-   * analyze를 다시 호출하지 않고
-   * 기존 작업 결과를 기다린다.
-   */
-  if (
-    prepared.analysis.status
-      === 'processing'
-  ) {
-    options.onProgress(
-      'AI가 사진과 영상을 분석하고 있습니다...',
-    );
-
-    return await pollAnalysisUntilComplete(
-      options.id,
-      {
-        intervalMs: 2000,
-        timeoutMs:
-          5 * 60 * 1000,
-
-        onProgress:
-          analysis => {
-            if (
-              analysis.status
-                === 'processing'
-            ) {
-              options.onProgress(
-                'AI가 사진과 영상을 분석하고 있습니다...',
-              );
-            }
-          },
-      },
-    );
+  if (prepared.analysis.status === 'completed' || prepared.analysis.status === 'processing') {
+    return finishAnalysis(prepared.analysis, options);
   }
 
   if (
@@ -383,51 +256,5 @@ export async function runAsAnalysis(options: {
       id: options.id,
     });
 
-  /*
-   * 서버 안전정책만으로 바로 결과가
-   * 결정된 경우에는 completed가
-   * 즉시 올 수도 있다.
-   */
-  if (
-    started.analysis.status
-      === 'completed'
-  ) {
-    return started.analysis;
-  }
-
-  if (
-    started.analysis.status
-      === 'failed'
-  ) {
-    throw new AsAnalysisRequestError(
-      started.analysis.error_message
-      || 'AI 분석에 실패했습니다. 다시 시도해 주세요.',
-    );
-  }
-
-  options.onProgress(
-    'AI가 사진과 영상을 분석하고 있습니다...',
-  );
-
-  return await pollAnalysisUntilComplete(
-    options.id,
-    {
-      intervalMs: 2000,
-
-      timeoutMs:
-        5 * 60 * 1000,
-
-      onProgress:
-        analysis => {
-          if (
-            analysis.status
-              === 'processing'
-          ) {
-            options.onProgress(
-              'AI가 사진과 영상을 분석하고 있습니다...',
-            );
-          }
-        },
-    },
-  );
+  return finishAnalysis(started.analysis, options);
 }

@@ -46,9 +46,9 @@ Deno.serve(async req => {
   if (model.length > 200) return json({ error: '모델 이름이 올바르지 않습니다.' }, 400);
 
   const db = createClient(url, serviceKey, { auth: { persistSession: false } });
-  if (errorMessage) {
+  if (errorMessage || body.status === 'failed') {
     const { data, error } = await db.rpc('fail_as_ai_analysis', {
-      p_id: analysisId, p_user_id: userId, p_lease: leaseId, p_error: errorMessage,
+      p_id: analysisId, p_user_id: userId, p_lease: leaseId, p_error: errorMessage || 'AI 분석 결과를 생성하지 못했습니다.',
     });
     if (error) return json({ error: '분석 실패 상태를 저장하지 못했습니다.' }, 409);
     return json({ completed: false, failed: true, analysis: data });
@@ -75,7 +75,9 @@ Deno.serve(async req => {
   let result;
   try {
     const input = parseAnalysisInput(analysis.input_payload);
-    result = applyAsSafetyPolicy(input, rawResult, (guides ?? []) as AsGuide[]);
+    const raw = rawResult as Record<string, unknown>;
+    const presentation = raw.presentation ?? body.presentation ?? raw.diagnostics ?? body.diagnostics;
+    result = applyAsSafetyPolicy(input, { ...raw, presentation }, (guides ?? []) as AsGuide[]);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'AI 결과 안전 검증에 실패했습니다.';
     const { error: failError } = await db.rpc('fail_as_ai_analysis', {
