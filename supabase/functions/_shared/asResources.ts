@@ -9,10 +9,16 @@ export function resourceItems(result: AsAnalysisResult, kind: AsResourceKind): s
     result.risk_level !== 'low' || result.safety_uncertain !== false || result.hazards?.length !== 0 ||
     !['ai', 'guide'].includes(result.procedure_source)) return [];
   const items = [...(result.parts ?? []), ...(result.tools ?? [])];
-  const names = kind === 'images' ? [result.issue_area, ...items]
-    : (result.purchase_search ?? []).map(entry => entry.item).filter(item => items.includes(item));
-  return [...new Set(names.filter(item => typeof item === 'string' && item.length <= 160
-    && /^[가-힣a-z0-9][가-힣a-z0-9 .·&()+×/,-]*$/i.test(item) && !/\d{3}[- ]?\d{3,4}[- ]?\d{4}/.test(item)))];
+  // Store types are for nearby lookup. Online search works without them.
+  const names = kind === 'images' ? [result.issue_area, ...items] : items;
+  const unique = new Map<string, string>();
+  for (const item of names) {
+    if (typeof item !== 'string' || item.length > 160 || !/^[가-힣a-z0-9][가-힣a-z0-9 .·&()+×/,-]*$/i.test(item)
+      || /\d{3}[- ]?\d{3,4}[- ]?\d{4}/.test(item)) continue;
+    const key = item.normalize('NFKC').replace(/\s/g, '').toLowerCase();
+    if (!unique.has(key)) unique.set(key, item);
+  }
+  return [...unique.values()];
 }
 
 function publicUrl(value: unknown) {
@@ -28,14 +34,14 @@ function publicUrl(value: unknown) {
 // removed, inaccessible or unverified detail page as a verified product.
 export function parseResources(kind: AsResourceKind, response: unknown): AsResource[] {
   const data = response as { results?: unknown; merchant_search_links?: unknown } | null;
-  if (!Array.isArray(data?.results)) return [];
+  if (!data) return [];
   const links = new Map<string, AsResource>();
   const add = (url: string | undefined, title: unknown, image?: string) => {
     if (url && !links.has(url) && typeof title === 'string' && title.trim()) {
       links.set(url, { title: title.trim().slice(0, 120), url, image });
     }
   };
-  for (const hit of data.results) {
+  for (const hit of Array.isArray(data.results) ? data.results : []) {
     if (!hit || typeof hit !== 'object') continue;
     if (kind === 'images') {
       const image = publicUrl(hit.thumbnail_url) ?? publicUrl(hit.image_url);

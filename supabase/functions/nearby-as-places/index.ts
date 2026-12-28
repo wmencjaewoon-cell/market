@@ -63,7 +63,7 @@ function asString(value: unknown): string {
 }
 
 function itemKey(value: string): string {
-  return value.trim().toLowerCase();
+  return value.replace(/\s/g, '').toLowerCase();
 }
 
 function compact(value: string): string {
@@ -237,6 +237,12 @@ function queryKeys(query: string): string[] {
   return uniqueStrings(keys.filter(key => key.length >= 2));
 }
 
+// A compound Core query may include a part that a trade listing omits.
+function serviceSubjects(query: string) {
+  return uniqueStrings(query.split(/[\s·&()/-]+/).map(token => queryKeys(token).at(-1) ?? '')
+    .filter(key => key.length >= 2 && !/^(?:전문|전문업체|업체|서비스|출장|가정용|수리|교체|수선|시공|공사|설치|정비|보수|점검|안전|탐지|센터|설비|인테리어|건설|건축)$/.test(key)));
+}
+
 // Store-category validation, not a product-to-store lookup table.
 // Parent categories and incidental words in business names are not enough.
 function matchScore(
@@ -244,6 +250,7 @@ function matchScore(
   name: string,
   category: string,
   intro = '',
+  acceptsInquiries = false,
 ): number {
   const nameKey = compact(name);
   const leaf = compact(category.split('>').at(-1) ?? '');
@@ -251,7 +258,7 @@ function matchScore(
   const description = compact(intro);
   const keys = queryKeys(entry.query);
   const query = keys[0] ?? '';
-  if (!query || !leaf) return 0;
+  if (!query || (!leaf && entry.kind === 'supplies')) return 0;
 
   const serviceRole = /수리|수선|설치|시공|공사|보수|정비|설비|출장|서비스센터|as센터|리모델링|집수리|열쇠|안전진단|기술사|점검|탐지/;
   const retailRole = /도매|소매|판매|자재|철물|공구|생활용품|편의점|마트|슈퍼|다이소|용품점|전문점|매장|상점|상회|백화점/;
@@ -295,20 +302,14 @@ function matchScore(
   const explicitServiceInIntro = serviceQuery && description.includes(query);
   const explicitServiceInName = serviceQuery && nameKey.includes(query);
   if (leafRetail && !leafService && !explicitServiceInName && !explicitServiceInIntro) return 0;
-  if (!((leafService && (leafMatch || nameMatch))
-    || explicitServiceInName
-    || explicitServiceInIntro)) return 0;
-  if (/^(집수리|종합집수리|주택수리|생활수리)$/.test(query)) return 1;
-  return leafService && leafMatch ? 3 : 2;
-}
-
-function matchesSearch(
-  entry: SearchPlan,
-  name: string,
-  category: string,
-  intro = '',
-): boolean {
-  return matchScore(entry, name, category, intro) > 0;
+  if (leafService && leafMatch) return 3;
+  if ((leafService && nameMatch) || explicitServiceInName || explicitServiceInIntro) return 2;
+  const subjects = serviceSubjects(entry.query);
+  const trade = subjects.some(key => leaf.includes(key));
+  if (trade && (leafService || acceptsInquiries || serviceRole.test(nameKey))) return 2;
+  if (subjects.some(key => nameKey.includes(key)) && (leafService || serviceRole.test(nameKey))) return 1;
+  if (acceptsInquiries && serviceRole.test(description) && subjects.some(key => description.includes(key))) return 1;
+  return 0;
 }
 
 function distanceMeters(lat1: number, lng1: number, lat2: number, lng2: number) {
@@ -476,12 +477,23 @@ Deno.serve(async req => {
 
   if (!plan.length) return json({ internal: [], external: [] });
 
-  const { data: stores, error: storesError } = await db.from('profiles').select(
-    'id,display_name,store_category,store_intro,store_address,store_detail_address,phone,is_phone_public,business_verified,store_accepts_inquiries,store_latitude,store_longitude',
-  ).eq('user_type', 'store').eq('business_verified', true)
-    .not('store_latitude', 'is', null).not('store_longitude', 'is', null).limit(300);
-
-  if (storesError) return json({ error: '앱 내 업체를 검색하지 못했습니다.' }, 500);
+  // Filter around the registered home before pagination. The exact 30 km
+  // distance test below still applies to every verified store.
+  const stores: unknown[] = [];
+  const longitudeSpan = 0.28 / Math.max(0.001, Math.cos(homeLat * Math.PI / 180));
+  let storesError = false;
+  const pageSize = 300;
+  for (let start = 0; ; start += pageSize) {
+    const { data, error } = await db.from('profiles').select(
+      'id,display_name,store_category,store_intro,store_address,store_detail_address,phone,is_phone_public,business_verified,store_accepts_inquiries,store_latitude,store_longitude',
+    ).eq('user_type', 'store').eq('business_verified', true)
+      .gte('store_latitude', homeLat - 0.28).lte('store_latitude', homeLat + 0.28)
+      .gte('store_longitude', homeLng - longitudeSpan).lte('store_longitude', homeLng + longitudeSpan)
+      .order('id').range(start, start + pageSize - 1);
+    if (error) { storesError = true; break; }
+    stores.push(...(data ?? []));
+    if (!data || data.length < pageSize) break;
+  }
 
   const candidates: Candidate[] = [];
   for (const rawStore of stores ?? []) {
@@ -505,7 +517,7 @@ Deno.serve(async req => {
       if (kind === 'service' && !acceptsInquiries) continue;
 
       const matches = plan.filter(entry =>
-        entry.kind === kind && matchesSearch(entry, name, category, intro),
+        entry.kind === kind && matchScore(entry, name, category, intro, acceptsInquiries) > 0,
       );
       if (!matches.length) continue;
 
@@ -517,7 +529,7 @@ Deno.serve(async req => {
       candidates.push({
         origin: 'internal',
         key: `${kind}:internal:${String(store.id)}`,
-        relevance: Math.max(...matches.map(entry => matchScore(entry, name, category, intro))),
+        relevance: Math.max(...matches.map(entry => matchScore(entry, name, category, intro, acceptsInquiries))),
         place: {
           id: store.id,
           name,
@@ -541,97 +553,118 @@ Deno.serve(async req => {
 
   const restKey = Deno.env.get('KAKAO_REST_API_KEY');
   if (!restKey) {
+    if (storesError && !stores.length) return json({ error: '주변 업체를 검색하지 못했습니다.' }, 503);
     return json({
       ...selectPlaces(candidates),
       warning: '외부 지역검색 설정이 없어 앱 인증 업체만 표시합니다.',
     });
   }
 
-  let partialFailure = false;
-  // 동일 검색어는 searchPlan에서 합쳐졌습니다.
-  // 최대 6개 물품 × 4개 유형 + 4개 수리 검색어, 동시 호출 8개 제한.
-  for (let offset = 0; offset < plan.length; offset += SEARCH_CONCURRENCY) {
-    const batch = plan.slice(offset, offset + SEARCH_CONCURRENCY);
+  let partialFailure = storesError;
+  const searchExternal = async (entries: SearchPlan[]) => {
+    // 동일 검색어는 searchPlan에서 합쳐졌습니다.
+    // 최대 6개 물품 × 4개 유형 + 4개 수리 검색어, 동시 호출 8개 제한.
+    for (let offset = 0; offset < entries.length; offset += SEARCH_CONCURRENCY) {
+      const batch = entries.slice(offset, offset + SEARCH_CONCURRENCY);
 
-    const searches = await Promise.all(batch.map(async entry => {
-      try {
-        const params = new URLSearchParams({
-          query: entry.query,
-          x: String(homeLng),
-          y: String(homeLat),
-          radius: '20000',
-          sort: 'distance',
-          size: '15',
-        });
-        const endpoint = `https://dapi.kakao.com/v2/local/search/keyword.json?${params}`;
-        const response = await fetch(endpoint, {
-          headers: { Authorization: `KakaoAK ${restKey}` },
-          signal: AbortSignal.timeout(5000),
-        });
-        if (!response.ok) return { ok: false, entry, documents: [] as unknown[] };
-        const data = asObject(await response.json());
-        if (!data || !Array.isArray(data.documents)) {
+      const searches = await Promise.all(batch.map(async entry => {
+        try {
+          const params = new URLSearchParams({
+            query: entry.query,
+            x: String(homeLng),
+            y: String(homeLat),
+            radius: '20000',
+            sort: 'distance',
+            size: '15',
+          });
+          const endpoint = `https://dapi.kakao.com/v2/local/search/keyword.json?${params}`;
+          const response = await fetch(endpoint, {
+            headers: { Authorization: `KakaoAK ${restKey}` },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!response.ok) return { ok: false, entry, documents: [] as unknown[] };
+          const data = asObject(await response.json());
+          if (!data || !Array.isArray(data.documents)) {
+            return { ok: false, entry, documents: [] as unknown[] };
+          }
+          return { ok: true, entry, documents: data.documents as unknown[] };
+        } catch {
           return { ok: false, entry, documents: [] as unknown[] };
         }
-        return { ok: true, entry, documents: data.documents as unknown[] };
-      } catch {
-        return { ok: false, entry, documents: [] as unknown[] };
-      }
-    }));
+      }));
 
-    for (const search of searches) {
-      if (!search.ok) partialFailure = true;
-      for (const rawPlace of search.documents) {
-        const place = asObject(rawPlace);
-        if (!place) continue;
+      for (const search of searches) {
+        if (!search.ok) partialFailure = true;
+        for (const rawPlace of search.documents) {
+          const place = asObject(rawPlace);
+          if (!place) continue;
 
-        const name = asString(place.place_name);
-        const category = asString(place.category_name);
-        const lat = coordinate(place.y, 90);
-        const lng = coordinate(place.x, 180);
-        if (!name || lat === null || lng === null) continue;
+          const name = asString(place.place_name);
+          const category = asString(place.category_name);
+          const lat = coordinate(place.y, 90);
+          const lng = coordinate(place.x, 180);
+          if (!name || lat === null || lng === null) continue;
 
-        // Use the actual leaf category before considering distance.
-        const relevance = matchScore(search.entry, name, category);
-        if (!relevance) continue;
+          // Use the actual leaf category before considering distance.
+          const relevance = matchScore(search.entry, name, category);
+          if (!relevance) continue;
 
-        const distance = distanceMeters(homeLat, homeLng, lat, lng);
-        if (distance > 20000) continue;
-        const kind = search.entry.kind;
-        const features = [
-          category,
-          distanceLabel(distance),
-          ...matchFeatures(kind, action),
-        ].filter(Boolean);
+          const distance = distanceMeters(homeLat, homeLng, lat, lng);
+          if (distance > 20000) continue;
+          const kind = search.entry.kind;
+          const features = [
+            category,
+            distanceLabel(distance),
+            ...matchFeatures(kind, action),
+          ].filter(Boolean);
 
-        const address = asString(place.road_address_name) || asString(place.address_name);
-        const externalId = asString(place.id) || `${compact(name)}:${lat}:${lng}`;
+          const address = asString(place.road_address_name) || asString(place.address_name);
+          const externalId = asString(place.id) || `${compact(name)}:${lat}:${lng}`;
 
-        candidates.push({
-          origin: 'external',
-          key: `${kind}:external:${externalId}`,
-          relevance,
-          place: {
-            name,
-            distance_m: distance,
-            category: category || '지역 업체',
-            address,
-            phone: asString(place.phone) || null,
-            place_url: asString(place.place_url) || null,
-            latitude: lat,
-            longitude: lng,
-            kind,
-            features,
-            matched_items: search.entry.items,
-            matched_queries: [search.entry.query],
-          },
-        });
+          candidates.push({
+            origin: 'external',
+            key: `${kind}:external:${externalId}`,
+            relevance,
+            place: {
+              name,
+              distance_m: distance,
+              category: category || '지역 업체',
+              address,
+              phone: asString(place.phone) || null,
+              place_url: asString(place.place_url) || null,
+              latitude: lat,
+              longitude: lng,
+              kind,
+              features,
+              matched_items: search.entry.items,
+              matched_queries: [search.entry.query],
+            },
+          });
+        }
       }
     }
+  };
+  await searchExternal(plan);
+  if (!candidates.some(candidate => candidate.place.kind === 'service')
+    && !stringItems(result.hazards).length && !stringItems(analysis.input_payload?.hazards).length) {
+    // Retry at most two shorter trade queries. Never broaden a safety referral.
+    const tried = new Set(plan.map(entry => compact(entry.query)));
+    const shorter: SearchPlan[] = [];
+    for (const entry of plan) {
+      if (entry.kind !== 'service') continue;
+      const subjects = serviceSubjects(entry.query);
+      if (subjects.length < 2) continue;
+      const query = subjects[0] + ' 수리';
+      if (tried.has(compact(query))) continue;
+      tried.add(compact(query));
+      shorter.push({ kind: 'service', query, items: [] });
+      if (shorter.length === 2) break;
+    }
+    if (shorter.length) await searchExternal(shorter);
   }
 
   const warning = partialFailure
-    ? '일부 외부 지역검색을 불러오지 못해 확인 가능한 업체만 표시합니다.'
+    ? '일부 업체 정보를 불러오지 못해 확인 가능한 업체만 표시합니다.'
     : undefined;
 
   return json({ ...selectPlaces(candidates), warning });

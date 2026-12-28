@@ -5,7 +5,7 @@ import {
   AS_MEDIA_BUCKET,
   AS_MIME_EXTENSIONS,
   clarificationAnswers,
-  coreDescription,
+  coreConversation,
   inputSafetyResult,
   parseAnalysisInput,
   type AsAnalysisRecord,
@@ -1034,18 +1034,13 @@ Deno.serve(
 
                       model,
 
-                      description: coreDescription(input),
-                      clarification_history: input.clarification_history ?? [],
+                      ...coreConversation(input),
 
                       categories:
                         input.categories,
 
                       symptoms:
                         input.symptoms,
-
-                      clarification_answer:
-                        input.clarification_answer
-                        ?? null,
 
                       // Exact addresses and coordinates never leave Supabase.
                       home_context:

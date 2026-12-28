@@ -231,7 +231,7 @@ function parseSearchTerms(value: unknown): string[] {
     ) continue;
 
     const cleaned = term.replace(/ +/g, ' ');
-    const key = cleaned.toLowerCase();
+    const key = itemKey(cleaned);
     if (seen.has(key)) continue;
     seen.add(key);
     result.push(cleaned);
@@ -302,13 +302,21 @@ export function clarificationAnswers(input?: AsAnalysisInput): AsClarificationAn
   return [...(input?.clarification_history ?? []), ...(input?.clarification_answer ? [input.clarification_answer] : [])];
 }
 
-// Market reads only description and the latest structured answer. Include earlier
-// turns in order. Keep hypothetical hazard wording out of observed_safety().
-export function coreDescription(input: AsAnalysisInput) {
-  return [input.description, ...(input.clarification_history ?? []).map(({ question, label }) => {
-    const hypothetical = detectAsHazards(question).length || hasEmergencySigns(question);
-    return hypothetical ? `이전 안전 확인 답변: ${label}` : `이전 질문: ${question}\n답변: ${label}`;
-  })].filter(Boolean).join('\n');
+// Market accepts two previous turns plus the active answer. A question must
+// never enter the symptom text that Core scans for observed hazards.
+const CORE_PRIOR_TURNS = 2;
+export function coreConversation(input: AsAnalysisInput) {
+  const history = input.clarification_history ?? [];
+  // A draft started on a previous release can already exceed the new limit.
+  const older = history.slice(0, -CORE_PRIOR_TURNS).map(({ question, label }) =>
+    detectAsHazards(question).length || hasEmergencySigns(question)
+      ? '이전 안전 확인 답변: ' + label
+      : '이전 질문: ' + question + '\n답변: ' + label);
+  return {
+    description: [input.description, ...older].filter(Boolean).join('\n'),
+    clarification_history: history.slice(-CORE_PRIOR_TURNS),
+    clarification_answer: input.clarification_answer ?? null,
+  };
 }
 
 function parseClarification(value: unknown): AsClarification | null {
@@ -503,30 +511,30 @@ if (videoCount > AS_MAX_VIDEOS) {
 // Process clauses separately so a denial cannot erase a second, positive sign.
 const sign = /(?:가스\s*냄새|(?:탄|타는)\s*냄새|연기|스파크|불꽃|과열|감전|누전|누수|침수|물기|균열)/.source;
 const deniedSigns = new RegExp(
-  `${sign}(?:\\s*(?:나|와|과|,|·)\\s*${sign})*\\s*(?:은|는|가|이|도)?\\s*(?:전혀\\s*)?(?:없(?!지|는\s*건\s*아)|아니(?!지)|나지\\s*않|보이지\\s*않|발생하지\\s*않)`, 'g',
+  `${sign}(?:\\s*(?:나|와|과|,|·)\\s*${sign})*\\s*(?:은|는|가|이|도)?\\s*(?:전혀\\s*)?(?:없(?!지|는\\s*건\\s*아)|아니(?!지)|나지\\s*않|보이지\\s*않|발생하지\\s*않)`, 'g',
 );
 function observed(value: string) {
-  return value.normalize('NFKC').replace(deniedSigns, '\n').replace(/가스(?:켓|킷)/g, ' ').replace(/[.!?。]/g, '\n');
+  return value.normalize('NFKC').replace(deniedSigns, '\n').replace(/조금/g, ' ').replace(/가스(?:켓|킷)/g, ' ').replace(/[.!?。]/g, '\n');
 }
 
-const structuralDamage = /(?:내력벽|구조체|구조물|기둥|슬래브|(?:^|\s)보(?=에|가|의|\s|$)).{0,12}(?:균열|갈라|금(?=이|을|\s|$)|손상|파손)|구조\s*(?:균열|손상|문제)|붕괴|structural|collapse/i;
+const structuralDamage = /(?:내력벽|외벽|벽체|벽(?=에|\s)|천장|구조체|구조물|기둥|슬래브|(?:^|\s)보(?=에|가|의|\s|$)).{0,12}(?:균열|갈라|금(?=이|을|갔|가|\s|$)|손상|파손)|구조\s*(?:균열|손상|문제)|붕괴|structural|collapse/i;
 
 export function detectAsHazards(value: string): AsHazard[] {
   const evidence = observed(value);
   const rules: [AsHazard, RegExp][] = [
-    ['electrical', /분전반|배전반|배선|전선|감전|스파크|합선|차단기.{0,8}(내부|탄|연기|불꽃)|콘센트.{0,10}(내부|탄|연기|불꽃|과열|고장|젖|물기|물이|누수)|electrical panel|wiring|sparks?/i],
+    ['electrical', /분전반|배전반|배선|전선|감전|스파크|합선|차단기.{0,8}(내부|탄|연기|불꽃)|콘센트.{0,10}(내부|탄|연기|불꽃|과열|고장|젖|물(?:기|이|을|방울|\s|$)|누수)|electrical panel|wiring|sparks?/i],
     ['gas', /가스|일산화탄소|\bgas\b|carbon monoxide/i],
     ['electrical_leak', /누전|합선|short circuit/i],
-    ['hidden_pipe', /(?:벽\s*(?:속|안쪽|내부)|매립|바닥\s*속).{0,12}(배관|누수|수도|물이)|벽(?:에서|면에서).{0,8}(?:누수|물이\s*(?:새|흐|나오))|내부\s*배관|concealed pipe/i],
+    ['hidden_pipe', /(?:벽\s*(?:속|안쪽|내부)|매립|바닥\s*속).{0,12}(배관|누수|수도|물이)|벽(?:면|에서|에선|에|\s).{0,8}(?:배관|누수|물(?:이|방울)?\s*(?:새|흐|나오|떨어))|내부\s*배관|concealed pipe/i],
     ['structural', structuralDamage],
-    ['major_leak', /천장.{0,15}(물이|물방울|물기|누수|젖|처짐)|대(?:형|량)\s*누수|물.{0,5}쏟아|침수|ceiling.{0,15}leak|flood/i],
+    ['major_leak', /천장.{0,15}(물(?:이|방울|기|\s|$)|누수|젖|처짐)|대(?:형|량)\s*누수|물.{0,5}쏟아|침수|ceiling.{0,15}leak|flood/i],
     ['heating', /보일러|난방|연소기|boiler|heating/i],
   ];
   return rules.filter(([, pattern]) => pattern.test(evidence)).map(([key]) => key);
 }
 
 export function hasEmergencySigns(value: string): boolean {
-  return /가스.{0,12}(냄새|새는|새고|샌다|샙|새요|새어|누출)|연기|불꽃|(?:탄|타는)\s*냄새|감전|붕괴|천장.{0,12}(처지|무너)|gas.{0,10}(smell|leak)|smoke|sparks/i.test(observed(value));
+  return /가스.{0,12}(냄새|새(?:는|고|요|어|서|면|져|\s|$)|샌|샙|누출)|대량\s*누수|침수|연기|불꽃|(?:탄|타는)\s*냄새|감전|붕괴|천장.{0,12}(처지|무너)|gas.{0,10}(smell|leak)|smoke|sparks/i.test(observed(value));
 }
 
 export function parseModelResult(
@@ -894,6 +902,8 @@ export function reportStatus(result: AsAnalysisResult | AsModelResult): AsReport
   if (result.recommended_action === 'expert_required' && result.risk_level !== 'high'
     && !result.hazards.length && !result.safety_uncertain
     && /(?:안내|절차|매뉴얼|진단).{0,12}(?:검증|생성)(?:하지 못|에 실패| 실패)/.test(result.reason)) return 'manual_unavailable';
+  if (result.recommended_action === 'expert_required' && result.risk_level !== 'high' && !result.hazards.length
+    && /(?:알려주신 내용으로는|현재 설명으로는) 작업 범위를 정하기 어렵/.test(result.reason)) return 'insufficient';
   return 'complete';
 }
 
@@ -913,7 +923,7 @@ export function applyAsSafetyPolicy(input: AsAnalysisInput, raw: unknown, guides
   const presentation = object(data.presentation ?? data.diagnostics ?? data);
   const difficulty = ['easy', 'moderate', 'hard', 'unknown'].includes(String(presentation.difficulty))
     ? presentation.difficulty as AsDifficulty : undefined;
-  const origin = { core_action: model.recommended_action, core_risk_level: model.risk_level, difficulty };
+  const origin = { core_action: model.recommended_action, core_risk_level: model.risk_level, ...(difficulty ? { difficulty } : {}) };
   const evidence = model.observations.map(item => `${model.issue_area} ${item}`).join('\n');
   const hazards = [...new Set([...model.hazards, ...detectAsHazards(evidence)])];
   const emergency = model.recommended_action === 'emergency' || hasEmergencySigns(evidence);
@@ -925,16 +935,21 @@ export function applyAsSafetyPolicy(input: AsAnalysisInput, raw: unknown, guides
 
   if (hazards.length || model.risk_level === 'high' || emergency) {
     const safe = safetyOnlyResult(hazards, emergency);
-    // Preserve Core's expert explanation, never return a procedure or shopping advice.
-    const keep = professional && !emergency && !unsafeNarrative.test([model.problem_summary, model.reason].join('\n'));
+    // Preserve Core's safety notices. Never expose DIY steps or purchase advice here.
+    const keep = (emergency ? model.recommended_action === 'emergency' : professional)
+      && !unsafeNarrative.test([model.problem_summary, model.reason].join('\n'));
     return {
       ...safe, ...origin, source: 'ai', report_status: 'safety_review',
       ...(keep ? {
         issue_area: model.issue_area, problem_summary: model.problem_summary, reason: model.reason,
-        observations: input.media.length ? model.observations : [],
-        possible_causes: model.possible_causes.filter(item => !unsafeNarrative.test(item)),
-        professional_checks: model.professional_checks.filter(item => !unsafeNarrative.test(item)),
-        limitations: model.limitations, service_search: model.service_search,
+        ...(!emergency ? {
+          observations: input.media.length ? model.observations.filter(item => !unsafeNarrative.test(item)) : [],
+          possible_causes: model.possible_causes.filter(item => !unsafeNarrative.test(item)),
+          professional_checks: model.professional_checks.filter(item => !unsafeNarrative.test(item)),
+          repair_overview: model.repair_overview.filter(item => !unsafeNarrative.test(item)),
+          limitations: model.limitations.filter(item => !unsafeNarrative.test(item)),
+          service_search: model.service_search,
+        } : {}),
       } : {}),
     };
   }
@@ -947,7 +962,7 @@ export function applyAsSafetyPolicy(input: AsAnalysisInput, raw: unknown, guides
 
   const answers = clarificationAnswers(input);
   const alreadyAsked = (question: string) => answers.some(answer => sameQuestion(answer.question, question));
-  const canAsk = answers.length < 5 && coreDescription({ ...input, clarification_history: answers }).length <= 2000;
+  const canAsk = answers.length <= CORE_PRIOR_TURNS;
   const clarification = pending && canAsk && !alreadyAsked(pending.question) ? pending : null;
   const safetyQuestionPending = !!detectAsHazards(questions).length || hasEmergencySigns(questions);
   const uncertain = input.safety_answer !== 'none' || model.safety_uncertain || safetyQuestionPending || model.risk_level === 'unknown';
@@ -955,8 +970,7 @@ export function applyAsSafetyPolicy(input: AsAnalysisInput, raw: unknown, guides
   let status = presentation.manual_status === 'unavailable' && !uncertain && action !== 'needs_more_info'
     ? 'manual_unavailable' as const : reportStatus(model);
 
-  if (status === 'complete' && action === 'expert_required' && (presentation.information === 'missing'
-      || /알려주신 내용으로는 작업 범위를 정하기 어렵/.test(model.reason))) status = 'insufficient';
+  if (status === 'complete' && action === 'expert_required' && presentation.information === 'missing') status = 'insufficient';
 
   // The Core manual has already passed scope/step validation. Only use the
   // published Supabase fallback when the callback has no complete procedure.
@@ -983,9 +997,7 @@ export function applyAsSafetyPolicy(input: AsAnalysisInput, raw: unknown, guides
     action = 'needs_more_info';
     if (!clarification) status = 'manual_unavailable';
   }
-  if (action === 'needs_more_info' && !clarification) {
-    if (status === 'complete') status = 'insufficient';
-  }
+  if (action === 'needs_more_info' && !clarification && status === 'complete') status = 'insufficient';
 
   const undecided = status === 'insufficient' || status === 'manual_unavailable' || action === 'needs_more_info';
   const self = action === 'self_repair';
@@ -1008,7 +1020,7 @@ export function applyAsSafetyPolicy(input: AsAnalysisInput, raw: unknown, guides
     professional_tools: professional && !undecided ? model.professional_tools : [],
     repair_overview: professional && !undecided ? model.repair_overview : [],
     reason: blocked ? '안전 기준상 직접 수리 절차를 제공할 수 없어 전문가 확인을 권장합니다.'
-      : status === 'insufficient' ? '현재 답변만으로는 안전한 작업 범위를 정하기 어렵습니다.' : model.reason,
+      : status === 'insufficient' && !professional ? '현재 답변만으로는 안전한 작업 범위를 정하기 어렵습니다.' : model.reason,
     follow_up_questions: action === 'needs_more_info' ? [] : model.follow_up_questions.filter((question, index, all) =>
       !alreadyAsked(question) && !all.slice(0, index).some(other => sameQuestion(other, question))),
     clarification: action === 'needs_more_info' ? clarification : null,

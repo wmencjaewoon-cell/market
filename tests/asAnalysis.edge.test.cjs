@@ -17,6 +17,7 @@ async function withHandler(overrides, callback) {
   const originalFetch = global.fetch;
   global.fetch = async (url, init) => {
     calls.push({ url, headers: init.headers, payload: init.body ? JSON.parse(init.body) : null });
+    if (overrides.search) return Response.json({ documents: overrides.search(new URL(url).searchParams.get('query')) });
     return overrides.response ?? Response.json({ accepted: true, analysis_id: analysisId }, { status: 202 });
   };
   let handler;
@@ -39,6 +40,8 @@ async function withHandler(overrides, callback) {
         neq: (field, value) => { filters.push([field, 'neq', value]); return builder; },
         not: () => builder,
         limit: () => builder,
+        gte: () => builder, lte: () => builder,
+        range: (start, end) => ({ data: (overrides.stores ?? []).slice(start, end + 1), error: overrides.storeError }),
         order: () => builder,
         update: values => { calls.push({ table, values, filters }); return builder; },
         then: (resolve, reject) => Promise.resolve({ data: table === 'as_ai_media' ? overrides.media ?? [] : [], error: null }).then(resolve, reject),
@@ -210,7 +213,7 @@ test('Core receives signed media and previous answers without home identifiers o
     assert.equal(payload.user_id, owner);
     assert.equal(payload.home_id, undefined);
     assert.equal(payload.media.length, 2);
-    assert.match(payload.description, /어디\?\n답변: 오른쪽/);
+    assert.equal(payload.description, input.description);
     assert.deepEqual(payload.clarification_history, record.input_payload.clarification_history);
     assert.deepEqual(payload.clarification_answer, answer);
     assert.ok(!calls.some(call => call.name === 'complete_as_ai_analysis'));
@@ -373,5 +376,36 @@ test('callback preserves professional evidence and handles a failed job even wit
       assert.deepEqual(saved[field], raw_result[field], field);
     }
     assert.equal(saved.difficulty, 'moderate');
+  });
+});
+
+test('registered home finds trade listings, excludes unrelated retailers, and keeps supply matches separate', async () => {
+  const result = { recommended_action: 'self_repair', issue_area: '가구 손잡이', risk_level: 'low', safety_uncertain: false,
+    hazards: [], parts: ['손잡이'], purchase_search: [{ item: '손잡이', store_types: ['철물점'] }], service_search: ['가구 손잡이 수리'] };
+  const store = { store_latitude: 37.01, store_longitude: 127, store_category: '가구', store_accepts_inquiries: true };
+  const options = { nearby: true, home: { latitude: 37, longitude: 127 }, env: { KAKAO_REST_API_KEY: 'mock' },
+    record: { status: 'completed', input_payload: { home_id: owner, safety_answer: 'none' }, result },
+    stores: [
+      ...Array.from({ length: 300 }, (_, id) => ({ ...store, id, display_name: '무관', store_category: '욕실' })),
+      { ...store, id: 'open', display_name: '목공소' }, { ...store, id: 'closed', display_name: '가구 수리', store_accepts_inquiries: false },
+    ], search: query => [
+      { id: 'retail', x: 127, y: 37, place_name: '가구점', category_name: '매장 > 가구판매점' },
+      { id: 'supplies', x: 127, y: 37, place_name: '시장철물', category_name: '쇼핑 > 철물점' },
+      { id: 'trade', x: 127.01, y: 37, place_name: '동네가구수리', category_name: '생활 > 수리서비스' },
+    ] };
+  const body = { analysis_id: analysisId, home_id: owner };
+  await withHandler(options, async (invoke, calls) => {
+    assert.equal((await invoke({ ...body, home_id: analysisId })).status, 403);
+    const data = await (await invoke(body)).json();
+    assert.deepEqual(data.internal.map(place => place.id), ['open']);
+    assert.deepEqual(data.external.map(place => place.name).sort(), ['동네가구수리', '시장철물'].sort());
+    assert.deepEqual(data.external.find(place => place.kind === 'supplies').matched_items, ['손잡이']);
+    assert.ok(calls.filter(call => call.url).every(call => new URL(call.url).searchParams.get('y') === '37'));
+  });
+  await withHandler({ ...options, storeError: true, search: query => query === '가구 수리'
+    ? [{ x: 127, y: 37, place_name: '가구수리센터', category_name: '수리' }] : [] }, async invoke => {
+    const data = await (await invoke(body)).json();
+    assert.ok(data.warning);
+    assert.equal(data.external[0].kind, 'service');
   });
 });

@@ -129,7 +129,7 @@ test('safety questions still withhold a reviewed DIY guide even when the model i
 test('water near actual hazards remains blocked regardless of an ordinary water symptom', () => {
   for (const description of [
     '물이 새서 콘센트가 젖었어요', '벽 내부 배관에서 물이 새요', '천장에서 물이 떨어져요',
-    '물이 쏟아져 침수됐어요', '보일러에서 물이 새요', '물이 새고 누전이 의심돼요',
+    '벽 누수', '콘센트에 물 들어감', '보일러에서 물이 새요', '물이 새고 누전이 의심돼요',
   ]) {
     const result = policy.applyAsSafetyPolicy({ ...faucetInput, description }, faucetModel, []);
     assert.equal(result.recommended_action, 'expert_required', description);
@@ -167,7 +167,7 @@ test('written hazardous symptoms override an explicit no-risk answer', () => {
   }
 });
 test('emergency signs do not become an ordinary consultation or DIY result', () => {
-  for (const description of ['가스 냄새가 나요', '연기가 나요', '감전됐어요', '천장이 무너져요']) {
+  for (const description of ['물이 쏟아져 침수됐어요', '대량 누수', '가스 냄새가 나요', '연기가 나요', '감전됐어요', '천장이 무너져요']) {
     const result = policy.applyAsSafetyPolicy({ ...input, description }, model, [guide]);
     assert.equal(result.recommended_action, 'emergency');
     assert.match(result.safety_warning, /119/);
@@ -466,8 +466,9 @@ test('same questions and duplicate options are suppressed across Core rounds', (
   assert.deepEqual(result.clarification, card);
   const history = [{ question: '어디에서 새나요', ...card.options[0] }];
   const answered = { ...faucetInput, clarification_history: history, clarification_answer: { question: '언제?', value: 'free_text', label: '어제' } };
-  assert.match(policy.coreDescription(answered), /위쪽/);
-  assert.match(policy.coreDescription(answered), /어디에서/);
+  assert.deepEqual(policy.coreConversation(answered), {
+    description: faucetInput.description, clarification_history: history, clarification_answer: answered.clarification_answer,
+  });
   const repeated = policy.applyAsSafetyPolicy(answered, faucetModel, []);
   assert.equal(repeated.report_status, 'insufficient');
   assert.equal(repeated.recommended_action, 'needs_more_info');
@@ -481,7 +482,7 @@ test('ordinary Korean words and negative findings are not observed hazards', () 
     assert.equal(policy.inputSafetyResult({ ...input, description }), null, description);
   }
   for (const description of ['거실 보에 금이 갔어요', '기둥에 균열', '벽 속 누수', '연기는 없지만 가스가 새고 있어요',
-    '콘센트에 물기가 없지만 불꽃이 보여요', '누전이 없지는 않아요']) {
+    '콘센트에 물기가 없지만 불꽃이 보여요', '누전이 없지는 않아요', '연기가 없는 건 아니에요']) {
     assert.ok(policy.inputSafetyResult({ ...input, description }), description);
   }
   const manual = { ...model, tools: ['보호 장갑'], parts: ['금속 손잡이'],
@@ -514,4 +515,25 @@ test('Core validation failure and uncertainty are distinct from a professional a
   assert.deepEqual(high.repair_steps, []);
   assert.deepEqual(high.purchase_search, []);
   assert.throws(() => policy.applyAsSafetyPolicy(input, { ...expert, reason: '분석 결과의 형식을 확인하지 못했습니다.' }, []), /검증/);
+});
+
+test('Market sends three complete turns without repeating questions in observed symptoms', () => {
+  const clarification_history = [{ question: '가스 냄새가 나나요?', value: 'no', label: '아니요' },
+    { question: '어디인가요?', value: 'left', label: '왼쪽' }];
+  const clarification_answer = { question: '언제인가요?', value: 'free_text', label: '어제부터' };
+  const full = { ...faucetInput, clarification_history, clarification_answer };
+  assert.deepEqual(policy.coreConversation(full), { description: faucetInput.description, clarification_history, clarification_answer });
+  assert.equal(policy.applyAsSafetyPolicy(full, faucetModel, []).clarification, null);
+  assert.deepEqual(policy.coreConversation(input).clarification_history, []);
+  const oldDraft = policy.coreConversation({ ...full, clarification_history: [{ ...clarification_answer, question: '시점?' }, ...clarification_history] });
+  assert.match(oldDraft.description, /시점.*\n답변: 어제부터/);
+  assert.deepEqual(oldDraft.clarification_history, clarification_history);
+});
+
+test('online products work without local store suggestions and skip duplicates and private names', () => {
+  const resources = load('asResources.ts');
+  const result = policy.applyAsSafetyPolicy(input, { ...model, tools: ['십자 드라이버', '십자드라이버', '010-1234-5678'],
+    repair_steps: ['조정', '완료 확인'], stop_conditions: ['파손 시 중단'] }, []);
+  assert.deepEqual(resources.resourceItems(result, 'products'), ['십자 드라이버']);
+  assert.equal(resources.parseResources('products', { merchant_search_links: [{ merchant: '판매처', url: 'https://store.example/search' }] }).length, 1);
 });
