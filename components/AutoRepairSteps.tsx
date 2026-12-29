@@ -19,12 +19,14 @@ type Props = {
   analysisId?: string;
   result: AsAnalysisResult;
   steps: string[];
+  heading?: string;
 };
 
 export default function AutoRepairSteps({
   analysisId,
   result,
   steps,
+  heading = '셀프 수리 방법',
 }: Props) {
   const theme = useAppTheme();
 
@@ -115,7 +117,7 @@ export default function AutoRepairSteps({
           fontWeight: '700',
         }}
       >
-        셀프 수리 방법
+        {heading}
       </Text>
 
       {steps.map((text, i) => {
@@ -138,15 +140,9 @@ export default function AutoRepairSteps({
               backgroundColor: theme.surface,
             }}
           >
-            <Text
-              style={{
-                color: theme.primary,
-                fontSize: 13,
-                fontWeight: '700',
-              }}
-            >
+            {heading !== '완료 확인' ? <Text style={{ color: theme.primary, fontSize: 13, fontWeight: '700' }}>
               STEP {i + 1}
-            </Text>
+            </Text> : null}
 
             <Text
               selectable
@@ -220,7 +216,7 @@ export default function AutoRepairSteps({
                     ).catch(() => {})
                   }
                 >
-                  참고 사진 · 실제 제품과 다를 수 있어요 · 출처 보기
+                  참고 사진 · {photo.title} · 출처 보기
                 </Text>
               </>
             ) : null}

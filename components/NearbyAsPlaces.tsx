@@ -29,6 +29,7 @@ type NearbyPlace = {
 
 type NearbyState = {
   requestKey: string;
+  serviceRadius?: number;
   places: NearbyPlace[];
   busy: boolean;
   error: string;
@@ -175,6 +176,7 @@ export default function NearbyAsPlaces({
         setState({
           requestKey,
           places: [...internal, ...external],
+          serviceRadius: typeof data?.service_radius_m === 'number' ? data.service_radius_m : undefined,
           busy: false,
           error: typeof data?.warning === 'string' ? data.warning : '',
         });
@@ -309,7 +311,7 @@ export default function NearbyAsPlaces({
 
       {shouldShowServices ? (
         <View style={styles.section}>
-          <Text style={styles.heading}>주변 수리 업체</Text>
+          <Text style={styles.heading}>주변 수리 업체{state.serviceRadius ? ' · ' + state.serviceRadius / 1000 + 'km 이내' : ''}</Text>
           <Text style={styles.help}>
             {isSelfRepair
               ? '직접 수리가 어렵다면 관련 수리 업체에 문의할 수 있어요.'

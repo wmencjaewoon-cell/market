@@ -9,9 +9,7 @@ import AutoRepairSteps from './AutoRepairSteps';
 
 
 const riskLabels = { low: '낮음', medium: '보통', high: '높음', unknown: '확인 필요' };
-// Core's market callback omits the Web trace. Use the common action-to-difficulty mapping.
 const difficultyLabels = { easy: '쉬움', moderate: '보통', hard: '어려움', unknown: '판단 보류' };
-const difficulty = { self_repair: '쉬움', complex: '보통', expert_required: '어려움', emergency: '판단 보류', needs_more_info: '확인 필요' };
 
 export default function AsAnalysisResult({ result, analysisId }: { result: AnalysisResult; analysisId?: string }) {
   const theme = useAppTheme();
@@ -28,8 +26,7 @@ export default function AsAnalysisResult({ result, analysisId }: { result: Analy
   const status = reportStatus(result);
   const withheld = status === 'insufficient' || status === 'manual_unavailable';
   const needsProfessional = !withheld && ['complex', 'expert_required'].includes(result.recommended_action);
-  const difficultyText = withheld || result.source === 'safety_policy' || result.safety_uncertain
-    ? '판단 보류' : result.difficulty ? difficultyLabels[result.difficulty] : difficulty[result.recommended_action];
+  const difficultyText = result.difficulty ? difficultyLabels[result.difficulty] : '확인 필요';
   const steps = showManual ? result.repair_steps : [];
   const conditions = /^작업 가능 조건 확인\s*[:：]/.test(steps[0] ?? '') ? steps[0].replace(/^작업 가능 조건 확인\s*[:：]\s*/, '') : '';
   const instructions = conditions ? steps.slice(1) : steps;
@@ -45,7 +42,7 @@ export default function AsAnalysisResult({ result, analysisId }: { result: Analy
   const facts = [
     ['위험도', riskLabels[result.risk_level] ?? '확인 필요'],
     ['예상 난이도', difficultyText],
-    ['자가 수리', withheld ? '판단 보류' : canRepair ? '가능' : result.diy_possible === false ? '비권장' : '확인 필요'],
+    ['자가 수리', withheld ? '판단 보류' : result.diy_possible === true ? '가능' : result.diy_possible === false ? '비권장' : '확인 필요'],
   ];
   useEffect(() => {
     let active = true;
@@ -127,24 +124,28 @@ return (
       </View>
     );
   };
-  const supply = (name: string) => {
-  const source = showGuide
-    ? result.guide?.steps ?? []
-    : hasVerification
-      ? instructions.slice(0, -1)
-      : instructions;
-
-  const refs = source.flatMap(
-    (s, i) =>
-      key(s).includes(key(name))
-        ? [i + 1]
-        : []
-  );
-
-  return refs.length
-    ? name + ' · ' + refs.join(', ') + '단계'
-    : name;
-};
+  const source = showGuide ? result.guide?.steps ?? [] : instructions;
+  const supply = (item: string) => {
+    const name = item.replace(/^(?:공구|부품|자재|재료|소모재)\s*[:：·]\s*/, '');
+    const matches = source.flatMap((step, index) => {
+      if (!key(step).includes(key(name))) return [];
+      const [title, detail] = step.split(/[:：]\s*/, 2);
+      const position = hasVerification && index === source.length - 1 ? '완료 확인' : String(index + 1) + '단계';
+      return [{ title: position + (detail ? ' ' + title : ''), detail: detail || title }];
+    });
+    const check = matches.find(({ detail }) => /규격|호환|치수|크기|지름|길이|두께|모양|맞는|대조|비교|동일|[0-9]\s*(?:mm|cm|㎜)/i.test(detail));
+    return [name, matches.length ? '용도 · ' + matches.map(m => m.title).join(', ') : '',
+      check ? '규격·호환 확인 · ' + check.detail : '규격·호환 확인 · 기존 제품의 모델명과 제조사 규격표를 대조하세요.']
+      .filter(Boolean).join('\n');
+  };
+  const parts = result.parts ?? [];
+  const labelled = parts.filter(item => /^(?:자재|재료|소모재)\s*[:：·]|(?:자재|재료|소모재)$/.test(item));
+  const materials = [...(result.materials ?? []), ...labelled];
+  const supplies = canRepair ? <>
+    {list('공구', (showGuide ? result.guide?.tools : result.tools)?.map(supply))}
+    {list('부품', parts.filter(item => !materials.includes(item)).map(supply))}
+    {list('자재', materials.map(supply))}
+  </> : null;
 
   const showSummary = !seen.has(key(result.problem_summary));
   if (showSummary) seen.add(key(result.problem_summary));
@@ -199,8 +200,7 @@ return (
       {showGuide && result.guide ? <>
         <Text style={styles.label}>{result.guide.title}</Text>
         <Text style={styles.body}>{result.guide.applicability}</Text>
-        {list('공구 및 준비물', result.guide.tools.map(supply))}
-        {list('부품·자재', result.parts?.map(supply))}
+        {supplies}
         <AutoRepairSteps
           analysisId={analysisId}
           result={result}
@@ -211,27 +211,7 @@ return (
       </> : null}
       {showManual ? <>
         {conditions ? list('작업 전 확인', [conditions]) : null}
-        {result.tools?.length ? (
-          list(
-            '공구 및 준비물',
-            result.tools.map(supply),
-          )
-        ) : (
-          <Text style={styles.muted}>
-            공구 · 필요한 공구가 확인되지 않았어요.
-          </Text>
-        )}
-
-        {result.parts?.length ? (
-          list(
-            '부품·자재',
-            result.parts.map(supply),
-          )
-        ) : (
-          <Text style={styles.muted}>
-            부품 · 새로 구매할 품목이 확인되지 않았어요.
-          </Text>
-        )}
+        {supplies}
         {list('주의사항 · 작업을 중단해야 하는 경우', result.stop_conditions)}
         <AutoRepairSteps
           analysisId={analysisId}
@@ -242,7 +222,8 @@ return (
               : instructions
           }
         />
-        {hasVerification ? list('완료 확인', instructions.slice(-1).map(item => item.replace(/^완료 확인\s*[:：]\s*/, ''))) : null}
+        {hasVerification ? <AutoRepairSteps analysisId={analysisId} result={result}
+          heading="완료 확인" steps={instructions.slice(-1)} /> : null}
       </> : null}
       {canRepair && !hasVerification
         ? <Text style={styles.body}>완료 확인 · 증상이 계속되거나 중단 조건에 해당하면 작업을 멈추고 문의해 주세요.</Text> : null}

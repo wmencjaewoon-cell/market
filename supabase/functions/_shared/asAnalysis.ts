@@ -160,6 +160,7 @@ export type AsAnalysisResult =
     core_action?: AsRecommendation;
     core_risk_level?: AsModelResult['risk_level'];
     difficulty?: AsDifficulty;
+    materials?: string[];
     report_status?: AsReportStatus;
 
     source:
@@ -977,19 +978,22 @@ export function applyAsSafetyPolicy(input: AsAnalysisInput, raw: unknown, guides
   const manual = model.repair_steps.length > 0 && model.stop_conditions.length > 0;
   const guide = manual ? null : guides.find(item => item.key === model.guide_key &&
     item.status === 'published' && item.reviewed_by && item.reviewed_at && item.steps.length && item.stop_conditions.length) ?? null;
-  const missingPart = !model.parts.length && model.repair_steps.some(step =>
+  const materials = action === 'self_repair' && Array.isArray(data.materials) ? texts(data.materials, 10, 160) : [];
+  const missingPart = !model.parts.length && !materials.length && model.repair_steps.some(step =>
     /교체(?:합니다|하세요|해\s*주세요)|바꿉니다|바꾸세요|바꿔\s*주세요/.test(step));
   // Keep the existing safety veto across older Market workers that see only the last selection.
   const restrictedAnswer = answers.some(({ value }) => value === 'integrated_light' || value === 'multiple_power_failure');
-  const blocked = action === 'self_repair' && (restrictedAnswer || (manual &&
-    [...model.tools, ...model.parts, ...model.repair_steps].some(hasForbiddenProcedureText)));
+  // Market normally uses recommended_action. Respect an explicit Core veto as well.
+  const diy = 'diy_possible' in data ? data.diy_possible : presentation.diy_possible;
+  const blocked = action === 'self_repair' && (diy === false || restrictedAnswer || (manual &&
+    [...model.tools, ...model.parts, ...materials, ...model.repair_steps].some(hasForbiddenProcedureText)));
   if (blocked) {
     action = 'expert_required';
     status = 'safety_review';
   } else if (status === 'manual_unavailable' || (action === 'self_repair' && manual && missingPart)) {
     status = 'manual_unavailable';
     if (action === 'self_repair') action = 'needs_more_info';
-  } else if (action === 'self_repair' && (uncertain || model.repairability === 'unknown')) {
+  } else if (action === 'self_repair' && (uncertain || diy === null || model.repairability === 'unknown')) {
     action = 'needs_more_info';
   } else if (action === 'self_repair' && model.risk_level !== 'low') {
     action = 'complex';
@@ -1002,7 +1006,7 @@ export function applyAsSafetyPolicy(input: AsAnalysisInput, raw: unknown, guides
   const undecided = status === 'insufficient' || status === 'manual_unavailable' || action === 'needs_more_info';
   const self = action === 'self_repair';
   const tools = self ? guide?.tools ?? model.tools : [];
-  const parts = self ? model.parts : [];
+  const parts = self ? model.parts.filter(name => !materials.some(item => itemKey(item) === itemKey(name))) : [];
   const risk = safetyQuestionPending && !professional ? 'unknown' : model.risk_level;
   const purchaseAllowed = action === model.recommended_action && !undecided && !uncertain && !blocked &&
     (risk === 'low' || risk === 'medium');
@@ -1024,9 +1028,9 @@ export function applyAsSafetyPolicy(input: AsAnalysisInput, raw: unknown, guides
     follow_up_questions: action === 'needs_more_info' ? [] : model.follow_up_questions.filter((question, index, all) =>
       !alreadyAsked(question) && !all.slice(0, index).some(other => sameQuestion(other, question))),
     clarification: action === 'needs_more_info' ? clarification : null,
-    tools, parts, repair_steps: self ? guide?.steps ?? model.repair_steps : [],
+    tools, parts, ...(self && materials.length ? { materials } : {}), repair_steps: self ? guide?.steps ?? model.repair_steps : [],
     stop_conditions: self ? guide?.stop_conditions ?? model.stop_conditions : [],
-    purchase_search: purchaseAllowed ? filterPurchaseSearch(model.purchase_search, self ? [...tools, ...parts] : model.likely_parts) : [],
+    purchase_search: purchaseAllowed ? filterPurchaseSearch(model.purchase_search, self ? [...tools, ...parts, ...materials] : model.likely_parts) : [],
     service_search: isSearchableAction(action) && isSearchableAction(model.recommended_action) ? model.service_search : [],
     diy_possible: undecided ? null : self, expert_required: undecided ? null : !self,
     guide: self ? guide : null, guide_pending_review: false,

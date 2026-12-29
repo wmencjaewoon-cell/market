@@ -409,3 +409,41 @@ test('registered home finds trade listings, excludes unrelated retailers, and ke
     assert.equal(data.external[0].kind, 'service');
   });
 });
+
+test('repair search expands only after trade and distance checks and stops at the first relevant ring', async () => {
+  const result = { recommended_action: 'expert_required', hazards: [], service_search: ['가구 수리'] };
+  const record = { status: 'completed', input_payload: { home_id: owner }, result };
+  const place = { x: 127, y: 37.01, place_name: '가구수리', category_name: '생활 > 가구수리' };
+  for (const [y, expected] of [[37.01, 3000], [37.04, 5000], [37.07, 10000], [37.15, 20000], [37.22, null]]) {
+    const options = { nearby: true, record, home: { latitude: 37, longitude: 127 }, env: { KAKAO_REST_API_KEY: 'mock' },
+      search: () => [{ ...place, category_name: '자동차 > 자동차정비' }, { ...place, category_name: '음식점' }, { ...place, y }] };
+    await withHandler(options, async (invoke, calls) => {
+      const data = await (await invoke({ analysis_id: analysisId, home_id: owner })).json();
+      const radii = calls.filter(c => c.url).map(c => Number(new URL(c.url).searchParams.get('radius')));
+      assert.deepEqual(radii, [3000, 5000, 10000, 20000].filter(r => r <= (expected ?? 20000)));
+      assert.equal(data.external.length, expected ? 1 : 0);
+      if (expected) assert.equal(data.external[0].latitude, y);
+    });
+  }
+});
+
+test('step image requests are scoped to a saved step and filter unconnected photos before picking a source', async () => {
+  const result = { recommended_action: 'self_repair', risk_level: 'low', diy_possible: true,
+    hazards: [], safety_uncertain: false, procedure_source: 'ai', issue_area: '서랍 손잡이', repair_steps: ['서랍 비우기: 내용물을 꺼냅니다.'] };
+  const record = { status: 'completed', result };
+  const request = { action: 'resources', id: analysisId, kind: 'images', item: '서랍 손잡이 서랍 비우기' };
+  const hit = { image_url: 'https://img.example/1', source_url: 'https://source.example/item' };
+  const response = Response.json({ status: 'success', results: [
+    { ...hit, title: '무관한 사진' }, { ...hit, title: '서랍 손잡이', description: '서랍 비우기' },
+  ] });
+  await withHandler({ record, response }, async invoke => {
+    assert.equal((await invoke({ ...request, item: '서랍 손잡이 분해' })).status, 403);
+    const { resources } = await (await invoke(request)).json();
+    assert.deepEqual(resources.map(r => r.title), ['서랍 손잡이']);
+  });
+  await withHandler({ record, response: Response.json({}, { status: 503 }) }, async invoke => {
+    const failed = await invoke(request);
+    assert.equal(failed.status, 502);
+    assert.equal((await failed.json()).resources, undefined);
+  });
+});

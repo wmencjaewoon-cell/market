@@ -16,6 +16,7 @@ export function ResourceSection({ analysisId, kind, items }: { analysisId: strin
   const request = useRef<AbortController | null>(null);
   const [selection, setSelection] = useState('');
   const [links, setLinks] = useState<AsResource[] | null>(null);
+  const [broken, setBroken] = useState<Set<string>>(new Set());
   const [error, setError] = useState('');
   useEffect(() => () => request.current?.abort(), []);
 
@@ -55,9 +56,16 @@ export function ResourceSection({ analysisId, kind, items }: { analysisId: strin
       : links.map(link => <TouchableOpacity key={link.url} accessibilityRole="link"
         onPress={() => void Linking.openURL(link.url).catch(() => setError('출처를 열 수 없어요.'))}
         style={{ flexDirection: 'row', minHeight: 44, alignItems: 'center', gap: 10 }}>
-        {link.image ? <Image source={{ uri: link.image }} style={{ width: kind === 'images' ? '48%' : 92,
+        {link.image && !broken.has(link.image) ? <Image onError={() => setBroken(prev => new Set(prev).add(link.image!))} source={{ uri: link.image }} style={{ width: kind === 'images' ? '48%' : 92,
 height: kind === 'images' ? 138 : 76, borderRadius: 6 }} resizeMode="contain" /> : null}
-        <Text style={{ flex: 1, color: theme.primary, lineHeight: 21, textDecorationLine: 'underline' }}>{link.title}</Text>
+        <View style={{ flex: 1, gap: 4 }}>
+          <Text style={{ color: theme.primary, lineHeight: 21, textDecorationLine: 'underline' }}>{link.title}</Text>
+          {link.detail ? <>
+            {link.price ? <Text style={{ color: theme.text, fontWeight: '700' }}>검색가 {link.price.toLocaleString('ko-KR')}원</Text> : null}
+            {link.specifications ? <Text style={{ color: theme.textMuted }}>상품 규격 · {link.specifications}</Text> : null}
+            <Text style={{ color: theme.primary }}>{link.merchant ? link.merchant + ' · ' : ''}구매 페이지 보기</Text>
+          </> : null}
+        </View>
       </TouchableOpacity>) : null}
   </View>;
 }

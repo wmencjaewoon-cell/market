@@ -551,12 +551,13 @@ Deno.serve(
         .eq('id', id).eq('user_id', user.id).eq('status', 'completed').maybeSingle();
       const result = analysis?.result;
 
+      const steps = result?.procedure_source === 'guide' ? result.guide?.steps : result?.repair_steps;
       const stepQuery =
         !!result &&
         kind === 'images' &&
         !!item &&
-        Array.isArray(result.repair_steps) &&
-        result.repair_steps.some(
+        Array.isArray(steps) &&
+        steps.some(
           (s: unknown) =>
             typeof s === 'string' &&
             stepPhoto(result, s) === item
@@ -593,20 +594,7 @@ Deno.serve(
         if (!response.ok) throw new Error();
         const data = await response.json();
         if (!['success', 'partial', 'no_results'].includes(data.status)) throw new Error();
-        let links = parseResources(kind, data);
-
-        if (stepQuery) {
-          const compact = (s: string) =>
-            s.replace(/\s/g, '').toLowerCase();
-
-          links = links.filter(link =>
-            item.split(/\s+/).every(
-              word =>
-                compact(link.title).includes(compact(word))
-            )
-          ).slice(0, 1);
-        }
-
+        const links = parseResources(kind, data, stepQuery ? { area: result.issue_area, query: item } : undefined);
         return json({ resources: links });
       } catch {
         return json({ error: '검색 서버에 연결하지 못했습니다.' }, 502);

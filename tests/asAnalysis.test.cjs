@@ -537,3 +537,37 @@ test('online products work without local store suggestions and skip duplicates a
   assert.deepEqual(resources.resourceItems(result, 'products'), ['십자 드라이버']);
   assert.equal(resources.parseResources('products', { merchant_search_links: [{ merchant: '판매처', url: 'https://store.example/search' }] }).length, 1);
 });
+
+test('only confirmed product information and step-related image metadata reach the report', () => {
+  const { parseResources, matchesStepPhoto } = load('asResources.ts');
+  const item = { title: '교체 부품', link_type: 'product_page', link_status: 'verified', merchant: '판매처',
+    price: 3200, currency: 'KRW', specifications: { 지름: '11mm' }, image_status: 'merchant_official',
+    product_url: 'https://shop.example/product', image_url: 'https://shop.example/photo' };
+  const [product, other] = parseResources('products', { results: [item, { ...item, product_url: 'https://shop.example/2',
+    image_status: 'unverified', currency: null }, { ...item, link_status: 'removed_or_discontinued' }] });
+  assert.equal(product.price, 3200);
+  assert.equal(product.specifications, '지름 11mm');
+  assert.equal(product.image, item.image_url);
+  assert.equal(product.url, item.product_url);
+  assert.equal(other.price, undefined);
+  assert.equal(other.image, undefined);
+  assert.ok(!matchesStepPhoto('서랍', '서랍 레일 교체', '서랍 정리', '가구'));
+  assert.ok(!matchesStepPhoto('서랍', '서랍 레일 교체', '레일 교체', '다른 제품'));
+  assert.ok(matchesStepPhoto('서랍', '서랍 레일 교체', '서랍 레일', '교체 방법'));
+});
+
+test('Core facts and material labels survive while a DIY veto always hides procedures and shopping', () => {
+  const raw = { ...model, tools: ['공구'], parts: ['부품'], materials: ['보수 자재'], repair_steps: ['준비', '확인'], stop_conditions: ['파손 시 중단'],
+    purchase_search: [{ item: '보수 자재', store_types: ['자재점'] }] };
+  const result = policy.applyAsSafetyPolicy(input, raw, []);
+  assert.equal(result.difficulty, undefined);
+  assert.deepEqual(result.materials, raw.materials);
+  assert.deepEqual(result.purchase_search, raw.purchase_search);
+  assert.ok(load('asResources.ts').resourceItems(result, 'products').includes('보수 자재'));
+  const denied = policy.applyAsSafetyPolicy(input, { ...raw, diy_possible: false, presentation: { difficulty: 'hard' } }, []);
+  assert.equal(denied.diy_possible, false);
+  assert.equal(denied.difficulty, 'hard');
+  assert.deepEqual(denied.repair_steps, []);
+  assert.deepEqual(denied.purchase_search, []);
+  assert.equal(denied.materials, undefined);
+});

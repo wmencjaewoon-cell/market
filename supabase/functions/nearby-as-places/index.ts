@@ -172,7 +172,7 @@ function searchPlan(
   // 전문가 작업용 공구는 구매 검색 대상이 아닙니다.
   if (allowSupplies) {
     const actualItems = action === 'self_repair'
-      ? [...stringItems(result.tools), ...stringItems(result.parts)]
+      ? [...stringItems(result.tools), ...stringItems(result.parts), ...stringItems(result.materials)]
       : stringItems(result.likely_parts);
     const allowedItems = new Map(
       actualItems.map(item => [itemKey(item), item]),
@@ -301,11 +301,14 @@ function matchScore(
   const serviceQuery = serviceRole.test(query);
   const explicitServiceInIntro = serviceQuery && description.includes(query);
   const explicitServiceInName = serviceQuery && nameKey.includes(query);
-  if (leafRetail && !leafService && !explicitServiceInName && !explicitServiceInIntro) return 0;
-  if (leafService && leafMatch) return 3;
-  if ((leafService && nameMatch) || explicitServiceInName || explicitServiceInIntro) return 2;
+  if (!leaf || (leafRetail && !leafService)) return 0;
+  // A coincidental business name cannot override an unrelated trade category.
   const subjects = serviceSubjects(entry.query);
   const trade = subjects.some(key => leaf.includes(key));
+  const genericService = /^(?:수리|수리서비스|수리센터|서비스센터|수선|시설관리|설비|주택수리|집수리|생활수리|기타수리|기타수리서비스|건설공사|설비공사)$/;
+  if (!leafMatch && !trade && !genericService.test(leaf)) return 0;
+  if (leafService && leafMatch) return 3;
+  if ((leafService && nameMatch) || explicitServiceInName || explicitServiceInIntro) return 2;
   if (trade && (leafService || acceptsInquiries || serviceRole.test(nameKey))) return 2;
   if (subjects.some(key => nameKey.includes(key)) && (leafService || serviceRole.test(nameKey))) return 1;
   if (acceptsInquiries && serviceRole.test(description) && subjects.some(key => description.includes(key))) return 1;
@@ -477,17 +480,17 @@ Deno.serve(async req => {
 
   if (!plan.length) return json({ internal: [], external: [] });
 
-  // Filter around the registered home before pagination. The exact 30 km
+  // Filter around the registered home before pagination. The exact 20 km
   // distance test below still applies to every verified store.
   const stores: unknown[] = [];
-  const longitudeSpan = 0.28 / Math.max(0.001, Math.cos(homeLat * Math.PI / 180));
+  const longitudeSpan = 0.19 / Math.max(0.001, Math.cos(homeLat * Math.PI / 180));
   let storesError = false;
   const pageSize = 300;
   for (let start = 0; ; start += pageSize) {
     const { data, error } = await db.from('profiles').select(
       'id,display_name,store_category,store_intro,store_address,store_detail_address,phone,is_phone_public,business_verified,store_accepts_inquiries,store_latitude,store_longitude',
     ).eq('user_type', 'store').eq('business_verified', true)
-      .gte('store_latitude', homeLat - 0.28).lte('store_latitude', homeLat + 0.28)
+      .gte('store_latitude', homeLat - 0.19).lte('store_latitude', homeLat + 0.19)
       .gte('store_longitude', homeLng - longitudeSpan).lte('store_longitude', homeLng + longitudeSpan)
       .order('id').range(start, start + pageSize - 1);
     if (error) { storesError = true; break; }
@@ -504,7 +507,7 @@ Deno.serve(async req => {
     if (lat === null || lng === null) continue;
 
     const distance = distanceMeters(homeLat, homeLng, lat, lng);
-    if (distance > 30000) continue;
+    if (distance > 20000) continue;
 
     const name = asString(store.display_name) || '업체';
     const category = asString(store.store_category);
@@ -551,21 +554,26 @@ Deno.serve(async req => {
     }
   }
 
+  const radii = [3000, 5000, 10000, 20000];
+  const within = (radius: number) => candidates.filter(c => c.place.kind !== 'service' || c.place.distance_m <= radius);
+  const hasService = (radius: number) => candidates.some(c => c.place.kind === 'service' && c.place.distance_m <= radius);
   const restKey = Deno.env.get('KAKAO_REST_API_KEY');
   if (!restKey) {
     if (storesError && !stores.length) return json({ error: '주변 업체를 검색하지 못했습니다.' }, 503);
+    const serviceRadius = radii.find(hasService) ?? 20000;
     return json({
-      ...selectPlaces(candidates),
+      ...selectPlaces(within(serviceRadius)), service_radius_m: serviceRadius,
       warning: '외부 지역검색 설정이 없어 앱 인증 업체만 표시합니다.',
     });
   }
 
   let partialFailure = storesError;
-  const searchExternal = async (entries: SearchPlan[]) => {
+  // Limit the combined work across parallel supplies and service searches.
+  const searchExternal = async (entries: SearchPlan[], radius: number, concurrency = SEARCH_CONCURRENCY / 2) => {
     // 동일 검색어는 searchPlan에서 합쳐졌습니다.
-    // 최대 6개 물품 × 4개 유형 + 4개 수리 검색어, 동시 호출 8개 제한.
-    for (let offset = 0; offset < entries.length; offset += SEARCH_CONCURRENCY) {
-      const batch = entries.slice(offset, offset + SEARCH_CONCURRENCY);
+    // 최대 6개 물품 × 4개 유형 + 4개 수리 검색어, 종류별 동시 호출 4개 제한.
+    for (let offset = 0; offset < entries.length; offset += concurrency) {
+      const batch = entries.slice(offset, offset + concurrency);
 
       const searches = await Promise.all(batch.map(async entry => {
         try {
@@ -573,14 +581,14 @@ Deno.serve(async req => {
             query: entry.query,
             x: String(homeLng),
             y: String(homeLat),
-            radius: '20000',
+            radius: String(radius),
             sort: 'distance',
             size: '15',
           });
           const endpoint = `https://dapi.kakao.com/v2/local/search/keyword.json?${params}`;
           const response = await fetch(endpoint, {
             headers: { Authorization: `KakaoAK ${restKey}` },
-            signal: AbortSignal.timeout(5000),
+            signal: AbortSignal.timeout(3000),
           });
           if (!response.ok) return { ok: false, entry, documents: [] as unknown[] };
           const data = asObject(await response.json());
@@ -610,7 +618,7 @@ Deno.serve(async req => {
           if (!relevance) continue;
 
           const distance = distanceMeters(homeLat, homeLng, lat, lng);
-          if (distance > 20000) continue;
+          if (distance > radius) continue;
           const kind = search.entry.kind;
           const features = [
             category,
@@ -644,14 +652,15 @@ Deno.serve(async req => {
       }
     }
   };
-  await searchExternal(plan);
-  if (!candidates.some(candidate => candidate.place.kind === 'service')
+  const supplies = plan.filter(entry => entry.kind === 'supplies');
+  const services = plan.filter(entry => entry.kind === 'service');
+  const shorter: SearchPlan[] = [];
+  if (services.length
     && result.safety_uncertain === false
     && analysis.input_payload?.safety_answer === 'none'
     && !stringItems(result.hazards).length && !stringItems(analysis.input_payload?.hazards).length) {
     // Retry at most two shorter trade queries. Never broaden a safety referral.
     const tried = new Set(plan.map(entry => compact(entry.query)));
-    const shorter: SearchPlan[] = [];
     for (const entry of plan) {
       if (entry.kind !== 'service') continue;
       const subjects = serviceSubjects(entry.query);
@@ -676,12 +685,23 @@ Deno.serve(async req => {
       }
       if (shorter.length === 2) break;
     }
-    if (shorter.length) await searchExternal(shorter);
   }
+
+  let serviceRadius = 20000;
+  const findServices = async () => {
+    if (!services.length) return;
+    for (const radius of radii) {
+      serviceRadius = radius;
+      await searchExternal(services, radius);
+      if (!hasService(radius) && shorter.length) await searchExternal(shorter, radius);
+      if (hasService(radius)) break;
+    }
+  };
+  await Promise.all([searchExternal(supplies, 20000), findServices()]);
 
   const warning = partialFailure
     ? '일부 업체 정보를 불러오지 못해 확인 가능한 업체만 표시합니다.'
     : undefined;
 
-  return json({ ...selectPlaces(candidates), warning });
+  return json({ ...selectPlaces(within(serviceRadius)), warning, service_radius_m: serviceRadius });
 });
