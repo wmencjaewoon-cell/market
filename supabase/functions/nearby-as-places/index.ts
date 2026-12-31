@@ -306,11 +306,15 @@ function matchScore(
   const subjects = serviceSubjects(entry.query);
   const trade = subjects.some(key => leaf.includes(key));
   const genericService = /^(?:수리|수리서비스|수리센터|서비스센터|수선|시설관리|설비|주택수리|집수리|생활수리|기타수리|기타수리서비스|건설공사|설비공사)$/;
+  const namedTrade = subjects.some(subject => nameKey.includes(subject));
   if (!leafMatch && !trade && !genericService.test(leaf)) return 0;
+  // A manufacturer with a different specialty can share the parent trade.
+  // Require a matching service phrase, not just a service word in its name.
+  if (!leafService && !acceptsInquiries && !explicitServiceInName && !explicitServiceInIntro) return 0;
   if (leafService && leafMatch) return 3;
   if ((leafService && nameMatch) || explicitServiceInName || explicitServiceInIntro) return 2;
-  if (trade && (leafService || acceptsInquiries || serviceRole.test(nameKey))) return 2;
-  if (subjects.some(key => nameKey.includes(key)) && (leafService || serviceRole.test(nameKey))) return 1;
+  if (trade && (leafService || acceptsInquiries)) return 2;
+  if (namedTrade && leafService) return 1;
   if (acceptsInquiries && serviceRole.test(description) && subjects.some(key => description.includes(key))) return 1;
   return 0;
 }
@@ -568,6 +572,11 @@ Deno.serve(async req => {
   }
 
   let partialFailure = storesError;
+  // Count hits before filtering without recording user IDs, coordinates, queries or names.
+  const stats = {
+    supplies: { requests: 0, failed: 0, hits: 0, matched: 0 },
+    service: { requests: 0, failed: 0, hits: 0, matched: 0 },
+  };
   // Limit the combined work across parallel supplies and service searches.
   const searchExternal = async (entries: SearchPlan[], radius: number, concurrency = SEARCH_CONCURRENCY / 2) => {
     // 동일 검색어는 searchPlan에서 합쳐졌습니다.
@@ -602,7 +611,13 @@ Deno.serve(async req => {
       }));
 
       for (const search of searches) {
-        if (!search.ok) partialFailure = true;
+        const counters = stats[search.entry.kind];
+        counters.requests++;
+        counters.hits += search.documents.length;
+        if (!search.ok) {
+          counters.failed++;
+          partialFailure = true;
+        }
         for (const rawPlace of search.documents) {
           const place = asObject(rawPlace);
           if (!place) continue;
@@ -619,6 +634,7 @@ Deno.serve(async req => {
 
           const distance = distanceMeters(homeLat, homeLng, lat, lng);
           if (distance > radius) continue;
+          counters.matched++;
           const kind = search.entry.kind;
           const features = [
             category,
@@ -657,6 +673,7 @@ Deno.serve(async req => {
   const shorter: SearchPlan[] = [];
   if (services.length
     && result.safety_uncertain === false
+    && result.risk_level !== 'high'
     && analysis.input_payload?.safety_answer === 'none'
     && !stringItems(result.hazards).length && !stringItems(analysis.input_payload?.hazards).length) {
     // Retry at most two shorter trade queries. Never broaden a safety referral.
@@ -664,13 +681,11 @@ Deno.serve(async req => {
     for (const entry of plan) {
       if (entry.kind !== 'service') continue;
       const subjects = serviceSubjects(entry.query);
-      if (subjects.length < 2) continue;
-      for (const subject of [
-        subjects[0],
-        subjects[subjects.length - 1],
-      ]) {
-        const query = subject + ' 수리';
-
+      if (!subjects.length) continue;
+      const alternatives = subjects.length === 1
+        ? [subjects[0] + ' 수리', subjects[0] + ' 보수']
+        : [subjects[0] + ' 수리', subjects[subjects.length - 1] + ' 수리'];
+      for (const query of alternatives) {
         if (tried.has(compact(query))) continue;
 
         tried.add(compact(query));
@@ -699,6 +714,7 @@ Deno.serve(async req => {
   };
   await Promise.all([searchExternal(supplies, 20000), findServices()]);
 
+  console.info('as_place_search', { ...stats, radius: serviceRadius });
   const warning = partialFailure
     ? '일부 업체 정보를 불러오지 못해 확인 가능한 업체만 표시합니다.'
     : undefined;

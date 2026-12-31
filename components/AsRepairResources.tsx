@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Image, Linking, Text, TouchableOpacity, View } from 'react-native';
 import { useAppTheme } from '../hooks/use-app-theme';
 import type { AsAnalysisResult } from '../lib/asAnalysis';
@@ -7,7 +7,7 @@ import { resourceItems, type AsResource, type AsResourceKind } from '../supabase
 
 export default function AsRepairResources({ analysisId, result }: { analysisId: string; result: AsAnalysisResult }) {
   return <View style={{ gap: 12 }}>
-    <ResourceSection analysisId={analysisId} kind="products" items={resourceItems(result, 'products')} />
+    <ResourceSection key={analysisId} analysisId={analysisId} kind="products" items={resourceItems(result, 'products')} />
   </View>;
 }
 
@@ -18,9 +18,7 @@ export function ResourceSection({ analysisId, kind, items }: { analysisId: strin
   const [links, setLinks] = useState<AsResource[] | null>(null);
   const [broken, setBroken] = useState<Set<string>>(new Set());
   const [error, setError] = useState('');
-  useEffect(() => () => request.current?.abort(), []);
-
-  const search = async (item: string) => {
+  const search = useCallback(async (item: string) => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -34,7 +32,14 @@ export function ResourceSection({ analysisId, kind, items }: { analysisId: strin
     } catch {
       if (!controller.signal.aborted) setError('검색하지 못했어요. 품목을 눌러 다시 시도해 주세요.');
     }
-  };
+  }, [analysisId, kind]);
+
+  const first = kind === 'products' ? items[0] : undefined;
+  useEffect(() => {
+    setSelection(''); setLinks(null); setError(''); setBroken(new Set());
+    if (first) void search(first);
+    return () => request.current?.abort();
+  }, [first, search]);
 
   if (!items.length) return null;
   const title = kind === 'images' ? '참고 이미지' : '온라인 상품';
@@ -42,7 +47,7 @@ export function ResourceSection({ analysisId, kind, items }: { analysisId: strin
     <Text style={{ color: theme.text, fontSize: 14, fontWeight: '700' }}>{title}</Text>
     <Text style={{ color: theme.textMuted, lineHeight: 20, fontSize: 13 }}>{kind === 'images'
       ? '항목을 누르면 외부 검색 이미지를 불러옵니다. 실제 모양과 다를 수 있어요.'
-      : '품목을 눌러 판매처를 찾아보세요. 구매 전 규격과 호환성을 확인해 주세요.'}</Text>
+      : '첫 품목의 판매처를 자동으로 찾아요. 다른 품목도 선택할 수 있어요. 구매 전 규격과 호환성을 확인해 주세요.'}</Text>
     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
       {items.map(item => <TouchableOpacity key={item} accessibilityRole="button" accessibilityLabel={item + ' ' + title}
         onPress={() => void search(item)} style={{ maxWidth: '100%', minHeight: 44, justifyContent: 'center',

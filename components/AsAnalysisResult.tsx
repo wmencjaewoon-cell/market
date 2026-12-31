@@ -129,20 +129,15 @@ return (
     const name = item.replace(/^(?:공구|부품|자재|재료|소모재)\s*[:：·]\s*/, '');
     const matches = source.flatMap((step, index) => {
       if (!key(step).includes(key(name))) return [];
-      const [title, detail] = step.split(/[:：]\s*/, 2);
-      const position = hasVerification && index === source.length - 1 ? '완료 확인' : String(index + 1) + '단계';
-      return [{ title: position + (detail ? ' ' + title : ''), detail: detail || title }];
+      return [hasVerification && index === source.length - 1 ? '완료 확인' : String(index + 1) + '단계'];
     });
-    const check = matches.find(({ detail }) => /규격|호환|치수|크기|지름|길이|두께|모양|맞는|대조|비교|동일|[0-9]\s*(?:mm|cm|㎜)/i.test(detail));
-    return [name, matches.length ? '용도 · ' + matches.map(m => m.title).join(', ') : '',
-      check ? '규격·호환 확인 · ' + check.detail : '규격·호환 확인 · 기존 제품의 모델명과 제조사 규격표를 대조하세요.']
-      .filter(Boolean).join('\n');
+    return matches.length ? name + '  ·  ' + matches.join(', ') : name;
   };
   const parts = result.parts ?? [];
   const labelled = parts.filter(item => /^(?:자재|재료|소모재)\s*[:：·]|(?:자재|재료|소모재)$/.test(item));
   const materials = [...(result.materials ?? []), ...labelled];
   const supplies = canRepair ? <>
-    {list('공구', (showGuide ? result.guide?.tools : result.tools)?.map(supply))}
+    {list('공구와 준비물', (showGuide ? result.guide?.tools : result.tools)?.map(supply))}
     {list('부품', parts.filter(item => !materials.includes(item)).map(supply))}
     {list('자재', materials.map(supply))}
   </> : null;
@@ -175,9 +170,9 @@ return (
       </TouchableOpacity> : null}
       {list('예상 원인', result.possible_causes, false, true)}
       {list('관찰한 내용', result.observations, false, true)}
-      {!result.possible_causes?.length && result.recommended_action !== 'emergency'
+      {!canRepair && !result.possible_causes?.length && result.recommended_action !== 'emergency'
         ? <Text style={styles.muted}>예상 원인은 추가 점검이 필요해요.</Text> : null}
-      {!withheld && result.repairability !== 'unknown' ? <Text style={styles.muted}>
+      {!withheld && (!canRepair || !!result.possible_causes?.length) && result.repairability !== 'unknown' ? <Text style={styles.muted}>
         {result.repairability === 'replacement_possible'
           ? '부품 교체로 해결될 가능성이 있습니다. 규격·호환성과 실제 손상 상태는 별도 확인이 필요합니다.'
           : '수리로 해결될 가능성이 있습니다. 실제 상태에 따라 작업 범위가 달라질 수 있습니다.'}
@@ -210,7 +205,7 @@ return (
         {list('작업을 중단해야 하는 경우', result.guide.stop_conditions)}
       </> : null}
       {showManual ? <>
-        {conditions ? list('작업 전 확인', [conditions]) : null}
+        {conditions ? list('작업 전 확인', conditions.split(' / ')) : null}
         {supplies}
         {list('주의사항 · 작업을 중단해야 하는 경우', result.stop_conditions)}
         <AutoRepairSteps

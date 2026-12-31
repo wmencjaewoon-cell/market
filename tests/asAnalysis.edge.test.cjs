@@ -447,3 +447,33 @@ test('step image requests are scoped to a saved step and filter unconnected phot
     assert.equal((await failed.json()).resources, undefined);
   });
 });
+
+test('a repair word in an unrelated manufacturer name is insufficient even on fallback', async () => {
+  const result = { recommended_action: 'expert_required', issue_area: '서랍 손잡이', risk_level: 'low',
+    safety_uncertain: false, hazards: [], service_search: ['가구 손잡이 수리'] };
+  const record = { status: 'completed', input_payload: { home_id: owner, safety_answer: 'none' }, result };
+  await withHandler({ nearby: true, record, home: { latitude: 37, longitude: 127 }, env: { KAKAO_REST_API_KEY: 'mock' },
+    search: query => query === '가구 수리' ? [
+      { x: 127, y: 37.01, place_name: '소파제작수리공장', category_name: '제조업 > 가구' },
+      { x: 127, y: 37.01, place_name: '동네가구수리', category_name: '제조업 > 가구' },
+    ] : [] }, async invoke => {
+    const data = await (await invoke({ analysis_id: analysisId, home_id: owner })).json();
+    assert.deepEqual(data.external.map(p => p.name), ['동네가구수리']);
+  });
+});
+
+test('one trade expands within the same subject and separates material stores', async () => {
+  const result = { recommended_action: 'self_repair', issue_area: '벽지', risk_level: 'low', safety_uncertain: false,
+    hazards: [], parts: ['벽지 접착제'], service_search: ['벽지 수리'],
+    purchase_search: [{ item: '벽지 접착제', store_types: ['철물점'] }] };
+  const record = { status: 'completed', input_payload: { home_id: owner, safety_answer: 'none' }, result };
+  await withHandler({ nearby: true, record, home: { latitude: 37, longitude: 127 }, env: { KAKAO_REST_API_KEY: 'mock' },
+    search: query => query === '벽지 보수'
+      ? [{ x: 127, y: 37.01, place_name: '벽지보수', category_name: '주거 > 수리서비스' }]
+      : query === '철물점' ? [{ x: 127, y: 37.01, place_name: '동네철물', category_name: '쇼핑 > 철물점' }] : [],
+  }, async invoke => {
+    const data = await (await invoke({ analysis_id: analysisId, home_id: owner })).json();
+    assert.deepEqual(data.external.map(p => p.kind).sort(), ['service', 'supplies']);
+    assert.equal(data.service_radius_m, 3000);
+  });
+});

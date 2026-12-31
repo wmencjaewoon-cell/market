@@ -165,7 +165,7 @@ export default function AutoRepairSteps({
                   lineHeight: 23,
                 }}
               >
-                {parts[2]}
+                {parts[2].replace(/\s+(?=(?:주의|완료 확인)\s*·)/g, '\n\n')}
               </Text>
             )}
 
